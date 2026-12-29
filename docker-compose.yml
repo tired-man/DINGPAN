@@ -1,0 +1,72 @@
+# GCP / 公网生产环境编排（含 Caddy 自动 HTTPS 与 WebSocket 反代，数据持久化至 ./data）
+services:
+  backend:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    container_name: dingpan-backend
+    restart: unless-stopped
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      TZ: Asia/Shanghai
+      DATABASE_URL: ${DATABASE_URL:-sqlite:////app/data/ashare.db}
+      ENABLE_SCHEDULER: ${ENABLE_SCHEDULER:-true}
+    volumes:
+      - ./data:/app/data
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/health', timeout=5)"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 15s
+    networks:
+      - dingpan-net
+
+  frontend:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+      args:
+        NEXT_PUBLIC_API_BASE: ""
+    container_name: dingpan-frontend
+    restart: unless-stopped
+    environment:
+      TZ: Asia/Shanghai
+      BACKEND_INTERNAL_URL: http://backend:8000
+      HOSTNAME: "0.0.0.0"
+      PORT: "3000"
+    depends_on:
+      backend:
+        condition: service_healthy
+    networks:
+      - dingpan-net
+
+  caddy:
+    image: caddy:2.8-alpine
+    container_name: dingpan-caddy
+    restart: unless-stopped
+    environment:
+      TZ: Asia/Shanghai
+      DOMAIN: ${DOMAIN:-:80}
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    depends_on:
+      - frontend
+      - backend
+    networks:
+      - dingpan-net
+
+volumes:
+  caddy_data:
+  caddy_config:
+
+networks:
+  dingpan-net:
+    driver: bridge
