@@ -15,9 +15,8 @@ from __future__ import annotations
 import json
 import logging
 from datetime import date
+from typing import Any
 
-from apscheduler.schedulers.background import BackgroundScheduler
-from apscheduler.triggers.cron import CronTrigger
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
@@ -48,7 +47,7 @@ logger = logging.getLogger("dingpan.scheduler")
 
 DEFAULT_DEMO_AUCTION_SYMBOLS = ["300308", "688981", "300750", "002594", "600519", "300059"]
 
-_scheduler: BackgroundScheduler | None = None
+_scheduler: Any | None = None
 
 
 def get_core_auction_symbols(db: Session) -> list[tuple[str, str]]:
@@ -519,7 +518,7 @@ def _job_forward_return_backfill() -> None:
     _run_job_safe("forward_return_settle_1600", _task)
 
 
-def start_scheduler() -> BackgroundScheduler | None:
+def start_scheduler() -> Any | None:
     global _scheduler
     settings = get_settings()
     if not settings.enable_scheduler:
@@ -530,6 +529,9 @@ def start_scheduler() -> BackgroundScheduler | None:
 
     if _scheduler is not None and _scheduler.running:
         return _scheduler
+
+    from apscheduler.schedulers.background import BackgroundScheduler
+    from apscheduler.triggers.cron import CronTrigger
 
     sched = BackgroundScheduler(timezone=SHANGHAI_TZ)
 

@@ -15,16 +15,17 @@ import io
 import re
 from typing import Any
 
-import openpyxl
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Response, UploadFile
 from pydantic import BaseModel, Field
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from app.ai.vision_importer import extract_watchlist_from_image
+from app.collectors.manager import collector_manager
 from app.collectors.stock_directory import (
     ensure_stock_directory_seeded,
     infer_market,
+    is_valid_cn_security_code,
     lookup_by_name,
     lookup_stock,
 )
@@ -37,10 +38,13 @@ from app.timezone import now_shanghai
 router = APIRouter(prefix="/api/watchlist", tags=["watchlist"])
 
 CODE_RE = re.compile(r"(?<!\d)(\d{6})(?!\d)")
+# Tongdaxin .blk format uses 7-digit codes: 1 + SH 6-digit, 0 + SZ 6-digit, 2 + BJ 6-digit
+TDX_BLK_CODE_RE = re.compile(r"(?<!\d)([012])(\d{6})(?!\d)")
+TDX_HASH_CODE_RE = re.compile(r"(?<!\d)([012])#(\d{6})(?!\d)")
 
 
 def _decode_bytes_safe(raw: bytes) -> str:
-    """Decode uploaded text/csv supporting UTF-8-BOM, UTF-8, GB18030, and GBK cleanly."""
+    """Decode uploaded text/csv/.blk supporting UTF-8-BOM, UTF-8, GB18030, and GBK cleanly."""
     for encoding in ("utf-8-sig", "utf-8", "gb18030", "gbk"):
         try:
             return raw.decode(encoding)
@@ -50,6 +54,8 @@ def _decode_bytes_safe(raw: bytes) -> str:
 
 
 def _extract_tokens_from_xlsx(raw: bytes) -> str:
+    import openpyxl
+
     wb = openpyxl.load_workbook(io.BytesIO(raw), read_only=True, data_only=True)
     lines: list[str] = []
     for sheet in wb.worksheets:
@@ -61,9 +67,31 @@ def _extract_tokens_from_xlsx(raw: bytes) -> str:
     return "\n".join(lines)
 
 
+def _normalize_tdx_blk_text(text: str) -> str:
+    """Convert Tongdaxin `.blk` 7-digit lines (`1588710`, `0300750`, `2835185`) or `1#588710` into 6-digit codes."""
+    normalized = TDX_HASH_CODE_RE.sub(r"\2", text)
+    out_lines: list[str] = []
+    for line in normalized.splitlines():
+        s = line.strip()
+        if not s:
+            continue
+        m7 = TDX_BLK_CODE_RE.fullmatch(s)
+        if m7 and is_valid_cn_security_code(m7.group(2)):
+            out_lines.append(m7.group(2))
+        else:
+            # Also expand inline 7-digit TDX codes separated by whitespace/commas
+            expanded = TDX_BLK_CODE_RE.sub(
+                lambda m: m.group(2) if is_valid_cn_security_code(m.group(2)) else m.group(0),
+                s,
+            )
+            out_lines.append(expanded)
+    return "\n".join(out_lines)
+
+
 def _parse_text_to_verified_stocks(db: Session, text: str) -> tuple[list[dict[str, Any]], list[dict[str, str]]]:
-    """Extract 6-digit A-share codes and stock names from arbitrary text and verify against directory."""
+    """Extract 6-digit A-share/ETF codes (including TDX .blk 7-digit codes) & names, verified against directory."""
     ensure_stock_directory_seeded(db)
+    text = _normalize_tdx_blk_text(text)
     all_dir = db.scalars(select(StockDirectory)).all()
     by_sym = {s.symbol: {"symbol": s.symbol, "name": s.name, "market": s.market, "industry": s.industry} for s in all_dir}
     by_name = {s.name: {"symbol": s.symbol, "name": s.name, "market": s.market, "industry": s.industry} for s in all_dir}
@@ -81,21 +109,25 @@ def _parse_text_to_verified_stocks(db: Session, text: str) -> tuple[list[dict[st
         if info:
             seen.add(code)
             verified.append({**info, "mismatch": False, "mismatch_reason": ""})
-        elif code.startswith(("000", "001", "002", "003", "300", "301", "600", "601", "603", "605", "688", "689", "430", "830", "831", "832", "833", "834", "835", "836", "837", "838", "839", "870", "871", "872", "873", "920")):
-            # Valid A-share code prefix even if not in offline seed subset
+        elif is_valid_cn_security_code(code):
+            # Valid A-share / ETF code prefix — attempt fast live name resolution
+            resolved = collector_manager.resolve_stock_info(code, db=db, allow_live=True)
             seen.add(code)
-            verified.append(
-                {
-                    "symbol": code,
-                    "name": code,
-                    "market": infer_market(code),
-                    "industry": "",
-                    "mismatch": True,
-                    "mismatch_reason": "代码格式符合A股规则，但离线简称映射表暂未收录，入库后联网自动补全",
-                }
-            )
+            if resolved["name"] != code:
+                verified.append({**resolved, "mismatch": False, "mismatch_reason": ""})
+            else:
+                verified.append(
+                    {
+                        "symbol": code,
+                        "name": code,
+                        "market": infer_market(code),
+                        "industry": "",
+                        "mismatch": True,
+                        "mismatch_reason": "代码格式符合A股/ETF规则，但离线简称映射表暂未收录，入库后联网自动补全",
+                    }
+                )
         else:
-            unrecognized.append({"raw": code, "reason": "非有效A股6位代码"})
+            unrecognized.append({"raw": code, "reason": "非有效A股/ETF 6位代码"})
 
     # 2. Match Chinese stock names line/token-wise for entries pasted without numeric codes
     tokens = [t.strip() for t in re.split(r"[\s,，;；|\t\r\n]+", text) if t.strip()]
@@ -257,10 +289,10 @@ def add_watchlist_item(payload: WatchlistCreate, db: Session = Depends(get_db)) 
                 detail=f"竞价核心高频监控池已达上限（≤ {settings.max_auction_core_stocks} 只），请先取消部分核心星标。",
             )
 
-    info = lookup_stock(db, sym)
+    info = collector_manager.resolve_stock_info(sym, db=db, allow_live=True)
     now = now_shanghai()
-    name = (payload.name or (info["name"] if info else sym)).strip()[:64]
-    market = (payload.market or (info["market"] if info else infer_market(sym))).strip()[:8]
+    name = (payload.name or info["name"] or sym).strip()[:64]
+    market = (payload.market or info["market"] or infer_market(sym)).strip()[:8]
 
     upsert_rows(
         db,

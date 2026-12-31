@@ -39,7 +39,14 @@ class Settings(BaseSettings):
 
     # Data collection mode: auto | live | mock
     data_mode: str = Field(default="auto", alias="DATA_MODE")
+    # Preferred market data provider: auto | tdx | tencent | akshare | mock
+    data_provider: str = Field(default="auto", alias="DATA_PROVIDER")
     tushare_token: str = Field(default="", alias="TUSHARE_TOKEN")
+
+    # Tongdaxin (通达信 / TDX) local data dir or remote HTTP bridge gateway
+    tdx_data_dir: str = Field(default="", alias="TDX_DATA_DIR")
+    tdx_gateway_url: str = Field(default="", alias="TDX_GATEWAY_URL")
+    tdx_gateway_token: str = Field(default="", alias="TDX_GATEWAY_TOKEN")
 
     # Strictly decoupled proxies
     data_proxy_url: str = Field(default="", alias="DATA_PROXY_URL")
@@ -78,6 +85,28 @@ class Settings(BaseSettings):
     def _validate_data_mode(cls, v: str) -> str:
         val = (v or "auto").strip().lower()
         return val if val in {"auto", "live", "mock"} else "auto"
+
+    @field_validator("data_provider")
+    @classmethod
+    def _validate_data_provider(cls, v: str) -> str:
+        val = (v or "auto").strip().lower()
+        return val if val in {"auto", "tdx", "tencent", "akshare", "mock"} else "auto"
+
+    @property
+    def tdx_configured(self) -> bool:
+        return bool(self.tdx_gateway_url.strip() or self.tdx_data_dir.strip())
+
+    @property
+    def tdx_mode(self) -> str:
+        has_gw = bool(self.tdx_gateway_url.strip())
+        has_dir = bool(self.tdx_data_dir.strip())
+        if has_gw and has_dir:
+            return "gateway+local_dir"
+        if has_gw:
+            return "gateway"
+        if has_dir:
+            return "local_dir"
+        return "disabled"
 
     @property
     def normalized_database_url(self) -> str:

@@ -9,7 +9,13 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.collectors.manager import collector_manager
-from app.collectors.stock_directory import ensure_stock_directory_seeded, infer_market, lookup_stock, search_stocks
+from app.collectors.stock_directory import (
+    ensure_stock_directory_seeded,
+    is_valid_cn_security_code,
+    price_precision_for_symbol,
+    search_stocks,
+    upsert_stock_directory_entry,
+)
 from app.db.models import MarketSentimentSnapshot, NewsItem, Watchlist
 from app.db.session import get_db
 from app.engines.technical_engine import compute_technical_analysis
@@ -91,14 +97,16 @@ def stock_kline_with_technicals(
     """Return K-line bars enriched with MA/BOLL/MACD/RSI/KDJ, pattern signals, key levels & news markers."""
     ensure_stock_directory_seeded(db)
     sym = symbol.strip()
-    info = lookup_stock(db, sym) or {
-        "symbol": sym,
-        "name": sym,
-        "market": infer_market(sym),
-        "industry": "",
-    }
     bars, status = collector_manager.get_kline(sym, period=period, count=count, force_live=force_refresh)
-    tech = compute_technical_analysis(bars)
+
+    # Persist real Chinese name embedded in live K-line (e.g. from Tencent qt / TDX) if available
+    bar_name = str(bars[-1].get("name") or "").strip() if bars else ""
+    if status != "Mock" and bar_name and bar_name != sym:
+        info = upsert_stock_directory_entry(db, sym, bar_name)
+    else:
+        info = collector_manager.resolve_stock_info(sym, db=db, allow_live=True)
+
+    tech = compute_technical_analysis(bars, price_precision=price_precision_for_symbol(sym))
     flow, _ = collector_manager.get_capital_flow(sym, force_live=force_refresh)
 
     # Find related news markers matching symbol or name for K-line event annotations
@@ -215,4 +223,9 @@ def search_stock_directory(
     limit: int = Query(default=15, ge=1, le=50),
     db: Session = Depends(get_db),
 ) -> dict:
-    return {"items": search_stocks(db, q, limit=limit)}
+    items = search_stocks(db, q, limit=limit)
+    cleaned = q.strip()
+    if is_valid_cn_security_code(cleaned) and not any(it["symbol"] == cleaned for it in items):
+        resolved = collector_manager.resolve_stock_info(cleaned, db=db, allow_live=True)
+        items = [resolved, *items][:limit]
+    return {"items": items}

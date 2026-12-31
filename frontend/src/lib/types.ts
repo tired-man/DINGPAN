@@ -45,6 +45,9 @@ export interface StockInfo {
   name: string;
   market: string;
   industry: string;
+  asset_type?: "stock" | "etf" | string;
+  price_precision?: number;
+  limit_pct?: number;
 }
 
 export interface WatchlistItem {

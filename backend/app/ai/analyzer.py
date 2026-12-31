@@ -18,7 +18,7 @@ from sqlalchemy.orm import Session
 from app.ai.client import chat_json_with_retry
 from app.ai.strategies import resolve_strategy_weights
 from app.collectors.manager import collector_manager
-from app.collectors.stock_directory import infer_market, lookup_stock
+from app.collectors.stock_directory import price_precision_for_symbol, upsert_stock_directory_entry
 from app.config import get_settings
 from app.db.models import AuctionSnapshot, NewsItem, StrategySignal
 from app.engines.technical_engine import compute_technical_analysis
@@ -214,17 +214,17 @@ def analyze_stock_multidimensional(
 ) -> dict[str, Any]:
     """Run full 4-dimensional analysis (LLM_REASONING_MODEL or rule fallback) and log strategy_signals."""
     sym = symbol.strip()
-    stock = lookup_stock(db, sym) or {
-        "symbol": sym,
-        "name": sym,
-        "market": infer_market(sym),
-        "industry": "",
-    }
     preset, weights = resolve_strategy_weights(strategy_profile, custom_weights)
 
     # Gather 5 inputs: technicals, capital flow, auction snapshot, related news, market sentiment
     bars, kline_status = collector_manager.get_kline(sym, period="daily", count=120)
-    tech = compute_technical_analysis(bars)
+    bar_name = str(bars[-1].get("name") or "").strip() if bars else ""
+    if kline_status != "Mock" and bar_name and bar_name != sym:
+        stock = upsert_stock_directory_entry(db, sym, bar_name)
+    else:
+        stock = collector_manager.resolve_stock_info(sym, db=db, allow_live=True)
+
+    tech = compute_technical_analysis(bars, price_precision=price_precision_for_symbol(sym))
     flow, _ = collector_manager.get_capital_flow(sym)
     sentiment = collect_and_persist_sentiment(db)
 

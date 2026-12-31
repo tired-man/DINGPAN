@@ -13,10 +13,8 @@ Strictly avoids C-compiled TA-Lib dependencies. Computes:
 
 from __future__ import annotations
 
+import math
 from typing import Any
-
-import numpy as np
-import pandas as pd
 
 
 def _clean_float(val: Any) -> float | None:
@@ -24,14 +22,17 @@ def _clean_float(val: Any) -> float | None:
         return None
     try:
         f = float(val)
-        if np.isnan(f) or np.isinf(f):
+        if math.isnan(f) or math.isinf(f):
             return None
         return round(f, 4)
     except (TypeError, ValueError):
         return None
 
 
-def compute_technical_analysis(bars: list[dict[str, Any]]) -> dict[str, Any]:
+def compute_technical_analysis(
+    bars: list[dict[str, Any]],
+    price_precision: int | None = None,
+) -> dict[str, Any]:
     """Compute indicators, pattern signals, and key levels on OHLCV bar dicts."""
     if not bars:
         return {
@@ -45,6 +46,9 @@ def compute_technical_analysis(bars: list[dict[str, Any]]) -> dict[str, Any]:
             },
             "technical_score": 50.0,
         }
+
+    import numpy as np
+    import pandas as pd
 
     df = pd.DataFrame(bars).copy()
     for col in ("open", "high", "low", "close", "volume", "amount"):
@@ -111,6 +115,10 @@ def compute_technical_analysis(bars: list[dict[str, Any]]) -> dict[str, Any]:
     last = df.iloc[-1]
     prev = df.iloc[-2] if n >= 2 else last
 
+    # Determine price precision (3 decimals for ETFs / sub-5 RMB tickers, else 2)
+    cur_close = float(last["close"])
+    prec = price_precision if price_precision in (2, 3) else (3 if cur_close > 0 and cur_close < 5.0 else 2)
+
     # 1. MA alignment
     if last["ma5"] > last["ma10"] > last["ma20"] > last["ma60"]:
         signals.append(
@@ -119,7 +127,7 @@ def compute_technical_analysis(bars: list[dict[str, Any]]) -> dict[str, Any]:
                 "name": "均线多头排列",
                 "direction": "bullish",
                 "strength": "strong",
-                "detail": f"MA5({last['ma5']:.2f}) > MA10({last['ma10']:.2f}) > MA20({last['ma20']:.2f}) > MA60({last['ma60']:.2f})",
+                "detail": f"MA5({last['ma5']:.{prec}f}) > MA10({last['ma10']:.{prec}f}) > MA20({last['ma20']:.{prec}f}) > MA60({last['ma60']:.{prec}f})",
             }
         )
         score += 14.0
@@ -130,7 +138,7 @@ def compute_technical_analysis(bars: list[dict[str, Any]]) -> dict[str, Any]:
                 "name": "均线空头排列",
                 "direction": "bearish",
                 "strength": "strong",
-                "detail": f"MA5({last['ma5']:.2f}) < MA10({last['ma10']:.2f}) < MA20({last['ma20']:.2f}) < MA60({last['ma60']:.2f})",
+                "detail": f"MA5({last['ma5']:.{prec}f}) < MA10({last['ma10']:.{prec}f}) < MA20({last['ma20']:.{prec}f}) < MA60({last['ma60']:.{prec}f})",
             }
         )
         score -= 14.0
@@ -141,7 +149,7 @@ def compute_technical_analysis(bars: list[dict[str, Any]]) -> dict[str, Any]:
                 "name": "站稳20日均线",
                 "direction": "bullish",
                 "strength": "medium",
-                "detail": f"收盘价 {last['close']:.2f} 位于 MA20({last['ma20']:.2f}) 上方",
+                "detail": f"收盘价 {last['close']:.{prec}f} 位于 MA20({last['ma20']:.{prec}f}) 上方",
             }
         )
         score += 6.0
@@ -152,7 +160,7 @@ def compute_technical_analysis(bars: list[dict[str, Any]]) -> dict[str, Any]:
                 "name": "受压20日均线",
                 "direction": "bearish",
                 "strength": "medium",
-                "detail": f"收盘价 {last['close']:.2f} 低于 MA20({last['ma20']:.2f})",
+                "detail": f"收盘价 {last['close']:.{prec}f} 低于 MA20({last['ma20']:.{prec}f})",
             }
         )
         score -= 6.0
@@ -227,7 +235,7 @@ def compute_technical_analysis(bars: list[dict[str, Any]]) -> dict[str, Any]:
                     "name": "放量突破近20日新高",
                     "direction": "bullish",
                     "strength": "strong",
-                    "detail": f"收盘 {last['close']:.2f} 突破近20日高点 {prev_20_high:.2f}，量比 {last['vol_ratio']:.2f}",
+                    "detail": f"收盘 {last['close']:.{prec}f} 突破近20日高点 {prev_20_high:.{prec}f}，量比 {last['vol_ratio']:.2f}",
                 }
             )
             score += 13.0
@@ -246,7 +254,7 @@ def compute_technical_analysis(bars: list[dict[str, Any]]) -> dict[str, Any]:
                 "name": "缩量回踩MA20",
                 "direction": "bullish",
                 "strength": "medium",
-                "detail": f"盘中回踩 MA20({last['ma20']:.2f}) 获支撑且量比缩至 {last['vol_ratio']:.2f}",
+                "detail": f"盘中回踩 MA20({last['ma20']:.{prec}f}) 获支撑且量比缩至 {last['vol_ratio']:.2f}",
             }
         )
         score += 8.0
@@ -282,13 +290,12 @@ def compute_technical_analysis(bars: list[dict[str, Any]]) -> dict[str, Any]:
                 "name": "突破布林上轨",
                 "direction": "bullish",
                 "strength": "medium",
-                "detail": f"收盘突破 BOLL 上轨({last['boll_upper']:.2f})，主升加速或短线亢奋",
+                "detail": f"收盘突破 BOLL 上轨({last['boll_upper']:.{prec}f})，主升加速或短线亢奋",
             }
         )
         score += 4.0
 
     # Support & Resistance levels
-    cur_close = float(last["close"])
     window20 = df.tail(20)
     window60 = df.tail(60)
     candidates_support = [
@@ -309,19 +316,19 @@ def compute_technical_analysis(bars: list[dict[str, Any]]) -> dict[str, Any]:
     ]
 
     supports = sorted(
-        {round(x, 2) for x in candidates_support if 0 < x < cur_close * 0.995},
+        {round(x, prec) for x in candidates_support if 0 < x < cur_close * 0.995},
         reverse=True,
     )[:3]
     if not supports:
-        supports = [round(cur_close * 0.96, 2), round(cur_close * 0.92, 2)]
+        supports = [round(cur_close * 0.96, prec), round(cur_close * 0.92, prec)]
 
     resistances = sorted(
-        {round(x, 2) for x in candidates_resist if x > cur_close * 1.005}
+        {round(x, prec) for x in candidates_resist if x > cur_close * 1.005}
     )[:3]
     if not resistances:
-        resistances = [round(cur_close * 1.05, 2), round(cur_close * 1.10, 2)]
+        resistances = [round(cur_close * 1.05, prec), round(cur_close * 1.10, prec)]
 
-    invalidation = round(supports[-1] * 0.985, 2) if supports else round(cur_close * 0.93, 2)
+    invalidation = round(supports[-1] * 0.985, prec) if supports else round(cur_close * 0.93, prec)
 
     # Build enriched series for frontend lightweight-charts
     enriched: list[dict[str, Any]] = []

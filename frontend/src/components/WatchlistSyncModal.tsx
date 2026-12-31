@@ -231,7 +231,7 @@ export function WatchlistSyncModal({ open, onClose, onSynced }: WatchlistSyncMod
             }`}
           >
             <FileSpreadsheet className="w-3.5 h-3.5" />
-            文件 / 剪贴板导入 (.txt/.csv/.xlsx)
+            文件 / 剪贴板导入 (.txt/.csv/.xlsx/.blk)
           </button>
           <button
             type="button"
@@ -255,7 +255,7 @@ export function WatchlistSyncModal({ open, onClose, onSynced }: WatchlistSyncMod
             }`}
           >
             <Download className="w-3.5 h-3.5" />
-            反向导出 & 本地监听脚本
+            反向导出 & 通达信/本地脚本
           </button>
         </div>
 
@@ -281,13 +281,13 @@ export function WatchlistSyncModal({ open, onClose, onSynced }: WatchlistSyncMod
                   上传同花顺 / 通达信自选导出文件
                 </div>
                 <p className="text-[11px] text-terminal-muted">
-                  支持 .txt / .csv / .xlsx（自动兼容 UTF-8 与 GBK/GB18030 防乱码）
+                  支持同花顺 .txt/.csv/.xlsx 及通达信 .blk 板块文件（自动兼容 UTF-8 与 GBK/GB18030 防乱码）
                 </p>
                 <label className="mt-1 px-3 py-1.5 rounded bg-sky-600/20 hover:bg-sky-600/30 border border-sky-500/40 text-sky-300 text-xs cursor-pointer">
                   选择本地文件
                   <input
                     type="file"
-                    accept=".txt,.csv,.xlsx"
+                    accept=".txt,.csv,.xlsx,.blk"
                     className="hidden"
                     onChange={(e) => {
                       const f = e.target.files?.[0];
@@ -300,14 +300,14 @@ export function WatchlistSyncModal({ open, onClose, onSynced }: WatchlistSyncMod
 
               <div className="md:col-span-7 flex flex-col gap-2">
                 <label htmlFor="watchlist-paste-area" className="text-xs text-slate-300">
-                  或直接粘贴任意文本（自动正则提取 6 位代码与股票简称并核验映射表）：
+                  或直接粘贴任意文本（支持 6 位 A 股/ETF 代码、通达信 7 位码如 1588710 及股票简称）：
                 </label>
                 <textarea
                   id="watchlist-paste-area"
                   rows={4}
                   value={pasteText}
                   onChange={(e) => setPasteText(e.target.value)}
-                  placeholder="示例：600519 贵州茅台, 300750, 中际旭创, 688981"
+                  placeholder="示例：588710, 600519 贵州茅台, 300750, 1588000, 中际旭创"
                   className="w-full rounded bg-terminal-bg border border-terminal-border p-2.5 text-xs text-slate-100 font-mono focus:outline-none focus:border-sky-400"
                 />
                 <div className="flex justify-end">
@@ -329,7 +329,7 @@ export function WatchlistSyncModal({ open, onClose, onSynced }: WatchlistSyncMod
             <div className="border border-dashed border-terminal-border rounded-md p-6 bg-terminal-bg text-center space-y-2.5">
               <ImageIcon className="w-7 h-7 text-amber-400 mx-auto" />
               <div className="text-xs font-medium text-slate-200">
-                上传手机 / 电脑同花顺自选列表截图（调用 LLM_FAST_MODEL 视觉识别）
+                上传手机 / 电脑同花顺或通达信自选列表截图（调用 LLM_FAST_MODEL 视觉识别）
               </div>
               <p className="text-[11px] text-terminal-muted">
                 识别后自动与本地 A 股全市场代码映射表交叉核验，代码/简称不一致项将高亮标注待人工确认。
@@ -356,7 +356,7 @@ export function WatchlistSyncModal({ open, onClose, onSynced }: WatchlistSyncMod
                 <div className="bg-terminal-bg border border-terminal-border rounded-md p-3.5 space-y-2">
                   <div className="text-xs font-semibold text-slate-100">导出纯 6 位代码 .txt</div>
                   <p className="text-[11px] text-terminal-muted">
-                    一行一个 6 位代码，可直接通过同花顺 PC 端“导入自选板块”功能无损导回。
+                    一行一个 6 位代码，可直接通过同花顺 / 通达信 PC 端“导入自选板块”功能无损导回。
                   </p>
                   <button
                     type="button"
@@ -389,10 +389,22 @@ export function WatchlistSyncModal({ open, onClose, onSynced }: WatchlistSyncMod
                   本地自动监听同步脚本（零抓包 · 仅新增模式）
                 </div>
                 <p className="text-[11px] text-terminal-muted">
-                  在本地电脑运行以下命令，监听同花顺导出文件哈希变化并自动增量同步到本机或 GCP 远程服务：
+                  在本地电脑运行以下命令，监听同花顺导出文件或通达信 T0002/blocknew/ZXG.blk 变化并自动增量同步：
                 </p>
                 <pre className="text-[11px] font-mono bg-[#070a0f] border border-terminal-border rounded p-2.5 text-sky-300 overflow-x-auto">
-{`python scripts/local_watchlist_sync.py --watch ~/Desktop/ths_export.txt --api http://localhost:8000 --group "同花顺自动同步"`}
+{`python scripts/local_watchlist_sync.py --watch "C:\\new_tdx\\T0002\\blocknew\\ZXG.blk" --api http://localhost:8000 --group "通达信同步"`}
+                </pre>
+              </div>
+
+              <div className="bg-terminal-bg border border-terminal-border rounded-md p-3.5 space-y-1.5">
+                <div className="text-xs font-semibold text-slate-200">
+                  通达信 (TDX) 行情桥接网关（本地 vipdoc + 可选 pytdx 实时行情）
+                </div>
+                <p className="text-[11px] text-terminal-muted">
+                  在安装通达信的电脑运行桥接服务，并将地址配置为后端 TDX_GATEWAY_URL（支持 Tailscale / 反向代理直连云端）：
+                </p>
+                <pre className="text-[11px] font-mono bg-[#070a0f] border border-terminal-border rounded p-2.5 text-emerald-300 overflow-x-auto">
+{`python scripts/tdx_bridge.py --tdx-dir "C:\\new_tdx" --host 0.0.0.0 --port 8765 --token your-secret`}
                 </pre>
               </div>
             </div>

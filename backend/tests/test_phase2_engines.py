@@ -185,6 +185,7 @@ def test_live_failure_gracefully_degrades_to_mock(monkeypatch: pytest.MonkeyPatc
     def _boom():
         raise ConnectionError("WAF 403 rate limited")
 
+    monkeypatch.setattr(mgr.tencent, "fetch_indices", _boom)
     monkeypatch.setattr(mgr.akshare, "fetch_indices", _boom)
     indices, status = mgr.get_indices(force_live=True)
     assert status == "Mock"

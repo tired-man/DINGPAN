@@ -1,9 +1,11 @@
-"""Unified DataCollectorManager implementing Live -> Cached -> Mock auto-degradation.
+"""Unified DataCollectorManager implementing TDX -> Tencent/Sina -> AKShare -> Cached -> Mock.
 
 Core rules:
-- Non-trading hours serve local cache without hammering upstream free APIs.
-- Repeated upstream failures open the circuit breaker and transparently degrade
-  to Cached or Mock data so the service NEVER crashes.
+- Respects `DATA_PROVIDER` (`auto` | `tdx` | `tencent` | `akshare` | `mock`) and `DATA_MODE`.
+- Non-trading hours serve local cache without polling upstream APIs, EXCEPT on a cold cache miss
+  where a single one-shot live fetch populates a long-TTL (600s) cache before ever falling back to Mock.
+- Repeated upstream failures open a per-provider circuit breaker and transparently degrade
+  to the next provider -> Cached -> structured Mock so the service NEVER crashes.
 - Tracks real-time data status (`Live` / `Cached` / `Mock`) in `runtime_state`.
 """
 
@@ -11,6 +13,7 @@ from __future__ import annotations
 
 import logging
 import time
+from collections.abc import Callable
 from datetime import date
 from typing import Any
 
@@ -20,13 +23,23 @@ from sqlalchemy.orm import Session
 from app.collectors.akshare_adapter import AKShareAdapter
 from app.collectors.base import CircuitBreaker
 from app.collectors.mock_provider import MockMarketAdapter
+from app.collectors.stock_directory import (
+    enrich_stock_info,
+    infer_market,
+    lookup_stock,
+    upsert_stock_directory_entry,
+)
+from app.collectors.tdx_adapter import TdxAdapter
+from app.collectors.tencent_adapter import TencentSinaAdapter
 from app.collectors.tushare_adapter import TushareProAdapter
 from app.config import get_settings
 from app.db.models import AuctionTick, MarketSentimentSnapshot, NewsItem
 from app.runtime_state import DataSourceStatus, runtime_state
-from app.timezone import is_active_market_window, latest_trading_day, now_shanghai
+from app.timezone import is_active_market_window, latest_trading_day
 
 logger = logging.getLogger("dingpan.collectors.manager")
+
+OFF_HOURS_CACHE_TTL = 600.0
 
 
 class _TTLCache:
@@ -50,35 +63,53 @@ class _TTLCache:
 
 
 class DataCollectorManager:
-    """Orchestrates AKShare, Tushare Pro, local cache, and structured Mock fallback."""
+    """Orchestrates TDX, Tencent/Sina, AKShare, Tushare Pro, local cache, and structured Mock fallback."""
 
     def __init__(self) -> None:
+        self.tdx = TdxAdapter()
+        self.tencent = TencentSinaAdapter()
         self.akshare = AKShareAdapter()
         self.tushare = TushareProAdapter()
         self.mock = MockMarketAdapter()
         self.breaker = CircuitBreaker(failure_threshold=2, cooldown_seconds=120.0)
         self.cache = _TTLCache()
 
-    def _should_try_live(self, force_live: bool = False) -> bool:
-        mode = get_settings().data_mode
-        if mode == "mock":
-            return False
-        if mode == "live" or force_live:
-            return True
-        # In `auto` mode, prefer cache outside active trading hours unless no cache exists
-        return is_active_market_window()
+    def _ordered_providers(
+        self, candidates: list[tuple[str, Callable[[], Any]]]
+    ) -> list[tuple[str, Callable[[], Any]]]:
+        """Filter and prioritize candidate providers according to DATA_PROVIDER setting."""
+        settings = get_settings()
+        pref = settings.data_provider
+        if pref == "mock" or settings.data_mode == "mock":
+            return []
+
+        # Skip TDX automatically when neither TDX_GATEWAY_URL nor TDX_DATA_DIR is configured
+        available = [
+            (name, fn)
+            for name, fn in candidates
+            if name != "tdx" or self.tdx.is_available
+        ]
+        if pref == "auto":
+            return available
+
+        preferred = [(name, fn) for name, fn in available if name == pref]
+        others = [(name, fn) for name, fn in available if name != pref]
+        return preferred + others
 
     def _run_with_fallback(
         self,
         cache_key: str,
         endpoint_key: str,
-        live_fn,
-        mock_fn,
+        providers: list[tuple[str, Callable[[], Any]]],
+        mock_fn: Callable[[], Any],
         ttl: float = 60.0,
         force_live: bool = False,
         db_cache_fn=None,
     ) -> tuple[Any, DataSourceStatus]:
-        mode = get_settings().data_mode
+        settings = get_settings()
+        mode = settings.data_mode
+        active_window = is_active_market_window()
+        eff_ttl = ttl if active_window else max(ttl, OFF_HOURS_CACHE_TTL)
 
         # 1. Fresh memory cache hit (unless force_live)
         if not force_live:
@@ -88,36 +119,54 @@ class DataCollectorManager:
                 effective: DataSourceStatus = "Mock" if orig_status == "Mock" else "Cached"
                 return val, effective
 
-        # 2. Outside trading hours in `auto` mode: check stale memory cache or DB cache first
-        if mode == "auto" and not force_live and not is_active_market_window():
+        # 2. Outside trading hours in `auto` mode: prefer any non-Mock stale cache or DB cache first
+        if mode == "auto" and not force_live and not active_window:
             stale = self.cache.get(cache_key, allow_stale=True)
-            if stale is not None:
+            if stale is not None and stale[1] != "Mock":
+                self.cache.set(cache_key, stale[0], ttl=OFF_HOURS_CACHE_TTL, status="Cached")
                 runtime_state.mark_data_status("Cached", provider="cache")
                 return stale[0], "Cached"
             if db_cache_fn is not None:
-                db_val = db_cache_fn()
-                if db_val:
-                    self.cache.set(cache_key, db_val, ttl=300.0, status="Cached")
-                    runtime_state.mark_data_status("Cached", provider="database")
-                    return db_val, "Cached"
-
-        # 3. Try live adapter ONLY when permitted (active trading hours in auto mode, or live/force_live)
-        if mode != "mock" and self._should_try_live(force_live=force_live):
-            if not self.breaker.is_open(endpoint_key):
                 try:
-                    data = live_fn()
-                    self.breaker.record_success(endpoint_key)
-                    self.cache.set(cache_key, data, ttl=ttl, status="Live")
-                    runtime_state.mark_data_status("Live", provider=self.akshare.name, error=None)
-                    return data, "Live"
-                except Exception as exc:
-                    self.breaker.record_failure(endpoint_key)
-                    logger.warning("Live collector '%s' degraded (%s): %s", endpoint_key, type(exc).__name__, exc)
-                    runtime_state.mark_data_status("Cached", error=f"{endpoint_key}: {exc}")
+                    db_val = db_cache_fn()
+                    if db_val:
+                        self.cache.set(cache_key, db_val, ttl=OFF_HOURS_CACHE_TTL, status="Cached")
+                        runtime_state.mark_data_status("Cached", provider="database")
+                        return db_val, "Cached"
+                except Exception:
+                    pass
 
-        # 4. Degrade to stale memory cache -> DB cache -> structured Mock
+        # 3. Try live provider chain (active window, live/force_live, OR cold cache miss off-hours!)
+        ordered = self._ordered_providers(providers)
+        if mode != "mock" and ordered:
+            last_exc: Exception | None = None
+            for prov_name, fn in ordered:
+                cb_key = f"{prov_name}:{endpoint_key}"
+                if not force_live and self.breaker.is_open(cb_key):
+                    continue
+                try:
+                    data = fn()
+                    self.breaker.record_success(cb_key)
+                    self.cache.set(cache_key, data, ttl=eff_ttl, status="Live")
+                    runtime_state.mark_data_status("Live", provider=prov_name, error=None)
+                    return data, "Live"
+                except NotImplementedError:
+                    continue
+                except Exception as exc:
+                    last_exc = exc
+                    self.breaker.record_failure(cb_key)
+                    logger.warning(
+                        "Live collector '%s' degraded (%s): %s",
+                        cb_key,
+                        type(exc).__name__,
+                        exc,
+                    )
+            if last_exc is not None:
+                runtime_state.mark_data_status("Cached", error=f"{endpoint_key}: {last_exc}")
+
+        # 4. Degrade to stale memory cache (non-Mock preferred) -> DB cache -> structured Mock
         stale = self.cache.get(cache_key, allow_stale=True)
-        if stale is not None:
+        if stale is not None and stale[1] != "Mock":
             runtime_state.mark_data_status("Cached", provider="cache")
             return stale[0], "Cached"
 
@@ -136,11 +185,73 @@ class DataCollectorManager:
         runtime_state.mark_data_status("Mock", provider="mock")
         return mock_data, "Mock"
 
+    def resolve_stock_info(
+        self, symbol: str, db: Session | None = None, allow_live: bool = True
+    ) -> dict[str, Any]:
+        """Resolve accurate Chinese name, market (SH/SZ/BJ), asset_type & precision for any 6-digit code."""
+        sym = symbol.strip()
+        if db is not None:
+            found = lookup_stock(db, sym)
+            if found and found["name"] != sym:
+                return found
+
+        # Check adapter in-memory caches first
+        for adapter in (self.tdx, self.tencent):
+            cached_info = adapter.resolved_names.get(sym)
+            if cached_info and cached_info.get("name") and cached_info["name"] != sym:
+                if db is not None:
+                    return upsert_stock_directory_entry(
+                        db,
+                        sym,
+                        cached_info["name"],
+                        cached_info.get("market"),
+                        cached_info.get("industry", ""),
+                    )
+                return enrich_stock_info(cached_info)
+
+        # Perform fast live resolution via TDX / Tencent when permitted
+        settings = get_settings()
+        if allow_live and settings.data_mode != "mock" and settings.data_provider != "mock":
+            resolvers = self._ordered_providers(
+                [
+                    ("tdx", lambda: self.tdx.resolve_stock_info(sym)),
+                    ("tencent", lambda: self.tencent.resolve_stock_info(sym)),
+                ]
+            )
+            for _prov, fn in resolvers:
+                try:
+                    info = fn()
+                    if info and info.get("name") and info["name"] != sym:
+                        if db is not None:
+                            return upsert_stock_directory_entry(
+                                db,
+                                sym,
+                                info["name"],
+                                info.get("market"),
+                                info.get("industry", ""),
+                            )
+                        return enrich_stock_info(info)
+                except Exception:
+                    continue
+
+        return enrich_stock_info(
+            {
+                "symbol": sym,
+                "name": sym,
+                "market": infer_market(sym),
+                "industry": "",
+            }
+        )
+
     def get_indices(self, force_live: bool = False) -> tuple[list[dict[str, Any]], DataSourceStatus]:
         return self._run_with_fallback(
             cache_key="indices",
-            endpoint_key="akshare:indices",
-            live_fn=self.akshare.fetch_indices,
+            endpoint_key="indices",
+            providers=[
+                ("tdx", self.tdx.fetch_indices),
+                ("tencent", self.tencent.fetch_indices),
+                ("akshare", self.akshare.fetch_indices),
+            ],
             mock_fn=self.mock.fetch_indices,
             ttl=30.0,
             force_live=force_live,
@@ -174,8 +285,11 @@ class DataCollectorManager:
 
         data, status = self._run_with_fallback(
             cache_key="market_breadth",
-            endpoint_key="akshare:breadth",
-            live_fn=self.akshare.fetch_market_breadth,
+            endpoint_key="breadth",
+            providers=[
+                ("tdx", self.tdx.fetch_market_breadth),
+                ("akshare", self.akshare.fetch_market_breadth),
+            ],
             mock_fn=self.mock.fetch_market_breadth,
             ttl=45.0,
             force_live=force_live,
@@ -228,8 +342,8 @@ class DataCollectorManager:
 
         return self._run_with_fallback(
             cache_key=f"news:{limit}",
-            endpoint_key="akshare:news",
-            live_fn=lambda: self.akshare.fetch_news(limit=limit),
+            endpoint_key="news",
+            providers=[("akshare", lambda: self.akshare.fetch_news(limit=limit))],
             mock_fn=lambda: self.mock.fetch_news(limit=limit),
             ttl=40.0,
             force_live=force_live,
@@ -242,8 +356,12 @@ class DataCollectorManager:
         sym = symbol.strip()
         return self._run_with_fallback(
             cache_key=f"kline:{sym}:{period}:{count}",
-            endpoint_key="akshare:kline",
-            live_fn=lambda: self.akshare.fetch_kline(sym, period=period, count=count),
+            endpoint_key="kline",
+            providers=[
+                ("tdx", lambda: self.tdx.fetch_kline(sym, period=period, count=count)),
+                ("tencent", lambda: self.tencent.fetch_kline(sym, period=period, count=count)),
+                ("akshare", lambda: self.akshare.fetch_kline(sym, period=period, count=count)),
+            ],
             mock_fn=lambda: self.mock.fetch_kline(sym, period=period, count=count),
             ttl=90.0,
             force_live=force_live,
@@ -255,8 +373,11 @@ class DataCollectorManager:
         sym = symbol.strip()
         return self._run_with_fallback(
             cache_key=f"flow:{sym}",
-            endpoint_key="akshare:flow",
-            live_fn=lambda: self.akshare.fetch_capital_flow(sym),
+            endpoint_key="flow",
+            providers=[
+                ("tdx", lambda: self.tdx.fetch_capital_flow(sym)),
+                ("akshare", lambda: self.akshare.fetch_capital_flow(sym)),
+            ],
             mock_fn=lambda: self.mock.fetch_capital_flow(sym),
             ttl=90.0,
             force_live=force_live,
@@ -301,8 +422,11 @@ class DataCollectorManager:
 
         return self._run_with_fallback(
             cache_key=f"auction_ticks:{sym}:{td.isoformat()}",
-            endpoint_key="akshare:pre_min",
-            live_fn=lambda: self.akshare.fetch_pre_auction_ticks(sym, td),
+            endpoint_key="pre_min",
+            providers=[
+                ("tdx", lambda: self.tdx.fetch_pre_auction_ticks(sym, td)),
+                ("akshare", lambda: self.akshare.fetch_pre_auction_ticks(sym, td)),
+            ],
             mock_fn=lambda: self.mock.fetch_pre_auction_ticks(sym, td),
             ttl=20.0,
             force_live=force_live,
@@ -315,8 +439,8 @@ class DataCollectorManager:
         td = trade_date or latest_trading_day()
         return self._run_with_fallback(
             cache_key=f"auction_market:{td.isoformat()}",
-            endpoint_key="akshare:auction_market",
-            live_fn=lambda: self.akshare.fetch_auction_market_stats(td),
+            endpoint_key="auction_market",
+            providers=[("akshare", lambda: self.akshare.fetch_auction_market_stats(td))],
             mock_fn=lambda: self.mock.fetch_auction_market_stats(td),
             ttl=30.0,
             force_live=force_live,
@@ -329,8 +453,8 @@ class DataCollectorManager:
         capped = list(dict.fromkeys(symbols))[:20]
         return self._run_with_fallback(
             cache_key=f"closing_anomalies:{td.isoformat()}:{','.join(sorted(capped))}",
-            endpoint_key="akshare:closing",
-            live_fn=lambda: self.akshare.fetch_closing_auction_anomalies(capped, td),
+            endpoint_key="closing",
+            providers=[("akshare", lambda: self.akshare.fetch_closing_auction_anomalies(capped, td))],
             mock_fn=lambda: self.mock.fetch_closing_auction_anomalies(capped, td),
             ttl=60.0,
             force_live=force_live,
@@ -339,7 +463,7 @@ class DataCollectorManager:
     def get_core_bid_ask(
         self, symbol: str, allowed_core_symbols: set[str], force_live: bool = False
     ) -> dict[str, Any] | None:
-        """Guard stock_bid_ask_em strictly to is_auction_core=True (<= 20 stocks)."""
+        """Guard bid/ask polling strictly to is_auction_core=True (<= 20 stocks)."""
         max_core = get_settings().max_auction_core_stocks
         if len(allowed_core_symbols) > max_core or symbol not in allowed_core_symbols:
             raise ValueError(
@@ -347,8 +471,12 @@ class DataCollectorManager:
             )
         val, _ = self._run_with_fallback(
             cache_key=f"bid_ask:{symbol}",
-            endpoint_key="akshare:bid_ask",
-            live_fn=lambda: self.akshare.fetch_core_bid_ask(symbol) or self.mock.fetch_core_bid_ask(symbol),
+            endpoint_key="bid_ask",
+            providers=[
+                ("tdx", lambda: self.tdx.fetch_core_bid_ask(symbol)),
+                ("tencent", lambda: self.tencent.fetch_core_bid_ask(symbol)),
+                ("akshare", lambda: self.akshare.fetch_core_bid_ask(symbol)),
+            ],
             mock_fn=lambda: self.mock.fetch_core_bid_ask(symbol),
             ttl=10.0,
             force_live=force_live,

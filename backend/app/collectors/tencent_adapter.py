@@ -1,0 +1,518 @@
+"""Fast, lightweight Tencent / Sina market data adapter for A-shares and SH/SZ ETFs.
+
+Why this adapter exists alongside AKShare & TDX:
+- Zero heavy startup imports (uses only `httpx` + stdlib).
+- Works globally (including overseas Cloud Run regions where EastMoney WAF throttles).
+- Natively supports BOTH A-share equities (`sh600519`, `sz300750`, `bj835185`) AND
+  all Shanghai / Shenzhen ETFs (`sh588710`, `sh510300`, `sz159915`) with 3-decimal pricing
+  and exact official exchange Chinese names.
+- Strictly honors `DATA_PROXY_URL` (`trust_env=False`) so it never leaks into LLM traffic.
+"""
+
+from __future__ import annotations
+
+import logging
+import re
+from datetime import date
+from typing import Any
+
+import httpx
+
+from app.collectors.base import MarketDataAdapter
+from app.collectors.stock_directory import (
+    infer_market,
+    is_etf_symbol,
+    limit_pct_for_symbol,
+    price_precision_for_symbol,
+)
+from app.config import get_settings
+
+logger = logging.getLogger("dingpan.collectors.tencent")
+
+_HEADERS = {
+    "User-Agent": (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+        "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+    ),
+    "Accept": "*/*",
+}
+
+_QT_LINE_RE = re.compile(r'v_([a-z]{2}\d{6})="([^"]*)"')
+_SINA_LINE_RE = re.compile(r'hq_str_([a-z]{2}\d{6})="([^"]*)"')
+
+
+def _safe_float(val: Any, default: float = 0.0) -> float:
+    try:
+        if val is None:
+            return default
+        s = str(val).strip().replace("%", "").replace(",", "")
+        if not s or s == "-":
+            return default
+        return float(s)
+    except (ValueError, TypeError):
+        return default
+
+
+def _decode_cn_response(raw: bytes) -> str:
+    for enc in ("gbk", "gb18030", "utf-8"):
+        try:
+            return raw.decode(enc)
+        except UnicodeDecodeError:
+            continue
+    return raw.decode("utf-8", errors="ignore")
+
+
+def to_tencent_symbol(symbol: str, market: str | None = None) -> str:
+    """Convert a 6-digit code into Tencent/Sina prefixed code (`sh588710`, `sz300750`, `bj835185`)."""
+    sym = symbol.strip()
+    if len(sym) == 8 and sym[:2].lower() in {"sh", "sz", "bj"}:
+        return sym.lower()
+    mkt = (market or infer_market(sym)).strip().lower()
+    return f"{mkt}{sym}"
+
+
+def parse_tencent_quote_text(text: str) -> dict[str, dict[str, Any]]:
+    """Parse one or more `v_sh588710="...";` lines from qt.gtimg.cn into structured quote dicts."""
+    parsed: dict[str, dict[str, Any]] = {}
+    for match in _QT_LINE_RE.finditer(text):
+        tc_code = match.group(1).lower()
+        body = match.group(2)
+        if not body:
+            continue
+        fields = body.split("~")
+        if len(fields) < 38:
+            continue
+
+        market = tc_code[:2].upper()
+        sym = fields[2].strip() or tc_code[2:]
+        name = fields[1].strip()
+        if not name:
+            continue
+
+        prec = price_precision_for_symbol(sym)
+        price = round(_safe_float(fields[3]), prec)
+        pre_close = round(_safe_float(fields[4]), prec)
+        open_p = round(_safe_float(fields[5]), prec)
+        high_p = round(_safe_float(fields[33]), prec)
+        low_p = round(_safe_float(fields[34]), prec)
+        change = round(_safe_float(fields[31]), prec)
+        pct_chg = round(_safe_float(fields[32]), 2)
+        volume = _safe_float(fields[36] if len(fields) > 36 and fields[36] else fields[6])
+        # Tencent field[37] is turnover amount in 万元 (10,000 RMB)
+        amount_wan = _safe_float(fields[37])
+        amount = round(amount_wan * 10000.0, 2)
+        turnover_rate = round(_safe_float(fields[38]) if len(fields) > 38 else 0.0, 2)
+        amplitude = round(_safe_float(fields[43]) if len(fields) > 43 else 0.0, 2)
+        vol_ratio = round(_safe_float(fields[49]) if len(fields) > 49 else 0.0, 2)
+
+        parsed[tc_code] = {
+            "symbol": sym,
+            "name": name,
+            "market": market,
+            "price": price,
+            "pre_close": pre_close,
+            "open": open_p,
+            "high": high_p,
+            "low": low_p,
+            "change": change,
+            "pct_chg": pct_chg,
+            "volume": volume,
+            "amount": amount,
+            "turnover_rate": turnover_rate,
+            "amplitude": amplitude,
+            "vol_ratio": vol_ratio,
+            "bid1": round(_safe_float(fields[9]), prec),
+            "bid1_vol": _safe_float(fields[10]),
+            "ask1": round(_safe_float(fields[19]), prec),
+            "ask1_vol": _safe_float(fields[20]),
+            "timestamp": fields[30].strip() if len(fields) > 30 else "",
+            "data_source": "tencent_qt",
+        }
+    return parsed
+
+
+def parse_sina_quote_text(text: str) -> dict[str, dict[str, Any]]:
+    """Parse `var hq_str_sh588710="...";` lines from hq.sinajs.cn."""
+    parsed: dict[str, dict[str, Any]] = {}
+    for match in _SINA_LINE_RE.finditer(text):
+        tc_code = match.group(1).lower()
+        body = match.group(2)
+        if not body:
+            continue
+        fields = body.split(",")
+        if len(fields) < 32:
+            continue
+        market = tc_code[:2].upper()
+        sym = tc_code[2:]
+        name = fields[0].strip()
+        if not name:
+            continue
+        prec = price_precision_for_symbol(sym)
+        open_p = round(_safe_float(fields[1]), prec)
+        pre_close = round(_safe_float(fields[2]), prec)
+        price = round(_safe_float(fields[3]), prec)
+        high_p = round(_safe_float(fields[4]), prec)
+        low_p = round(_safe_float(fields[5]), prec)
+        # Sina volume is in shares; convert to hands (100 shares)
+        volume = round(_safe_float(fields[8]) / 100.0, 2)
+        amount = round(_safe_float(fields[9]), 2)
+        change = round(price - pre_close, prec) if pre_close > 0 else 0.0
+        pct_chg = round((price / pre_close - 1.0) * 100.0, 2) if pre_close > 0 else 0.0
+        amplitude = round((high_p - low_p) / pre_close * 100.0, 2) if pre_close > 0 else 0.0
+        parsed[tc_code] = {
+            "symbol": sym,
+            "name": name,
+            "market": market,
+            "price": price,
+            "pre_close": pre_close,
+            "open": open_p,
+            "high": high_p,
+            "low": low_p,
+            "change": change,
+            "pct_chg": pct_chg,
+            "volume": volume,
+            "amount": amount,
+            "turnover_rate": 0.0,
+            "amplitude": amplitude,
+            "vol_ratio": 0.0,
+            "bid1": round(_safe_float(fields[6]), prec),
+            "bid1_vol": round(_safe_float(fields[10]) / 100.0, 2),
+            "ask1": round(_safe_float(fields[7]), prec),
+            "ask1_vol": round(_safe_float(fields[20]) / 100.0, 2),
+            "timestamp": f"{fields[30]} {fields[31]}".strip(),
+            "data_source": "sina_hq",
+        }
+    return parsed
+
+
+def parse_tencent_kline_payload(
+    payload: dict[str, Any],
+    symbol: str,
+    period: str = "daily",
+    tc_code: str | None = None,
+    hfq_payload: dict[str, Any] | None = None,
+) -> tuple[list[dict[str, Any]], dict[str, Any] | None]:
+    """Parse Tencent `fqkline/get` JSON payload into normalized OHLCV bars + optional resolved stock info.
+
+    Tencent kline bar order is strictly: `[date, open, close, high, low, volume, ...]`.
+    """
+    sym = symbol.strip()
+    tc = tc_code or to_tencent_symbol(sym)
+    data_root = payload.get("data") if isinstance(payload, dict) else None
+    if not isinstance(data_root, dict):
+        return [], None
+
+    stock_node = data_root.get(tc)
+    if not isinstance(stock_node, dict):
+        # Handle fallback when market prefix differed
+        for k, v in data_root.items():
+            if isinstance(v, dict) and k.lower().endswith(sym):
+                tc = k.lower()
+                stock_node = v
+                break
+    if not isinstance(stock_node, dict):
+        return [], None
+
+    # Extract official name and latest snapshot from embedded `qt` block if present
+    resolved_info: dict[str, Any] | None = None
+    latest_qt_amount = 0.0
+    latest_qt_turnover = 0.0
+    latest_qt_date = ""
+    qt_block = stock_node.get("qt")
+    if isinstance(qt_block, dict):
+        qt_arr = qt_block.get(tc)
+        if isinstance(qt_arr, list) and len(qt_arr) >= 38:
+            qt_name = str(qt_arr[1]).strip()
+            if qt_name:
+                resolved_info = {
+                    "symbol": sym,
+                    "name": qt_name,
+                    "market": tc[:2].upper(),
+                    "industry": "ETF基金" if is_etf_symbol(sym) else "",
+                }
+            latest_qt_amount = round(_safe_float(qt_arr[37]) * 10000.0, 2)
+            latest_qt_turnover = round(_safe_float(qt_arr[38]) if len(qt_arr) > 38 else 0.0, 2)
+            ts = str(qt_arr[30]).strip() if len(qt_arr) > 30 else ""
+            if len(ts) >= 8 and ts[:8].isdigit():
+                latest_qt_date = f"{ts[:4]}-{ts[4:6]}-{ts[6:8]}"
+
+    p_map = {"daily": "day", "weekly": "week", "monthly": "month"}
+    p_key = p_map.get(period, "day")
+    raw_rows = (
+        stock_node.get(p_key)
+        or stock_node.get(f"qfq{p_key}")
+        or stock_node.get(f"hfq{p_key}")
+        or []
+    )
+    if not isinstance(raw_rows, list) or not raw_rows:
+        return [], resolved_info
+
+    # Optional HFQ lookup map
+    hfq_map: dict[str, tuple[float, float, float, float]] = {}
+    if isinstance(hfq_payload, dict):
+        h_root = hfq_payload.get("data")
+        if isinstance(h_root, dict) and isinstance(h_root.get(tc), dict):
+            h_node = h_root[tc]
+            h_rows = h_node.get(f"hfq{p_key}") or h_node.get(p_key) or []
+            for hr in h_rows:
+                if isinstance(hr, list) and len(hr) >= 5:
+                    dkey = str(hr[0])[:10]
+                    # [date, open, close, high, low, ...]
+                    hfq_map[dkey] = (
+                        _safe_float(hr[1]),
+                        _safe_float(hr[3]),
+                        _safe_float(hr[4]),
+                        _safe_float(hr[2]),
+                    )
+
+    stock_name = resolved_info["name"] if resolved_info else sym
+    limit_pct = limit_pct_for_symbol(sym, stock_name)
+    prec = price_precision_for_symbol(sym)
+    max_r = limit_pct / 100.0
+
+    bars: list[dict[str, Any]] = []
+    prev_close: float | None = None
+
+    for row in raw_rows:
+        if not isinstance(row, list) or len(row) < 6:
+            continue
+        dkey = str(row[0]).strip()[:10]
+        if len(dkey) != 10:
+            continue
+        open_p = round(_safe_float(row[1]), prec)
+        close_p = round(_safe_float(row[2]), prec)
+        high_p = round(_safe_float(row[3]), prec)
+        low_p = round(_safe_float(row[4]), prec)
+        vol = round(_safe_float(row[5]), 2)
+        if close_p <= 0:
+            continue
+
+        if prev_close is None:
+            prev_close = open_p if open_p > 0 else close_p
+
+        pct_chg = round((close_p / prev_close - 1.0) * 100.0, 2) if prev_close > 0 else 0.0
+        amplitude = round((high_p - low_p) / prev_close * 100.0, 2) if prev_close > 0 else 0.0
+
+        # Estimate amount from avg price * volume * 100 (or exact qt amount on latest day)
+        avg_p = (open_p + high_p + low_p + close_p) / 4.0
+        amount = round(vol * 100.0 * avg_p, 2)
+        turnover_rate = 0.0
+        if len(row) >= 8 and isinstance(row[7], (int, float, str)):
+            maybe_tr = _safe_float(row[7], -1.0)
+            if 0.0 <= maybe_tr <= 100.0:
+                turnover_rate = round(maybe_tr, 2)
+        if len(row) >= 9 and isinstance(row[8], (int, float, str)):
+            maybe_amt = _safe_float(row[8], -1.0)
+            if maybe_amt > 0:
+                amount = round(maybe_amt * 10000.0, 2)
+        if dkey == latest_qt_date and latest_qt_amount > 0:
+            amount = latest_qt_amount
+            if latest_qt_turnover > 0:
+                turnover_rate = latest_qt_turnover
+
+        hfq_vals = hfq_map.get(dkey, (open_p, high_p, low_p, close_p))
+        adj_factor = round(hfq_vals[3] / close_p, 6) if close_p > 0 else 1.0
+        limit_up_p = round(prev_close * (1.0 + max_r - 0.002), prec)
+        limit_down_p = round(prev_close * (1.0 - max_r + 0.002), prec)
+
+        bars.append(
+            {
+                "trade_date": dkey,
+                "symbol": sym,
+                "name": stock_name,
+                "open": open_p,
+                "high": high_p,
+                "low": low_p,
+                "close": close_p,
+                "pre_close": round(prev_close, prec),
+                "pct_chg": pct_chg,
+                "volume": vol,
+                "amount": amount,
+                "turnover_rate": turnover_rate,
+                "amplitude": amplitude,
+                "adj_factor": adj_factor,
+                "hfq_open": round(hfq_vals[0], 4),
+                "hfq_high": round(hfq_vals[1], 4),
+                "hfq_low": round(hfq_vals[2], 4),
+                "hfq_close": round(hfq_vals[3], 4),
+                "is_limit_up": close_p >= limit_up_p and prev_close > 0,
+                "is_limit_down": close_p <= limit_down_p and prev_close > 0,
+                "is_broken_board": high_p >= limit_up_p and close_p < limit_up_p and prev_close > 0,
+                "is_one_word_board": open_p == high_p == low_p == close_p and close_p >= limit_up_p,
+                "is_suspended": vol <= 0,
+            }
+        )
+        prev_close = close_p
+
+    return bars, resolved_info
+
+
+class TencentSinaAdapter(MarketDataAdapter):
+    """Lightweight global A-share + ETF adapter using Tencent qt/fqkline & Sina fallback."""
+
+    name = "tencent"
+
+    def __init__(self) -> None:
+        self.resolved_names: dict[str, dict[str, Any]] = {}
+
+    def _client(self, timeout: float = 4.5) -> httpx.Client:
+        proxy = get_settings().data_proxy_url.strip() or None
+        return httpx.Client(
+            proxy=proxy,
+            timeout=timeout,
+            headers=_HEADERS,
+            trust_env=False,
+            follow_redirects=True,
+        )
+
+    def fetch_quote(self, symbol: str) -> dict[str, Any]:
+        sym = symbol.strip()
+        tc = to_tencent_symbol(sym)
+        with self._client() as client:
+            resp = client.get(f"https://qt.gtimg.cn/q={tc}")
+            resp.raise_for_status()
+            parsed = parse_tencent_quote_text(_decode_cn_response(resp.content))
+            if tc in parsed and parsed[tc]["price"] > 0:
+                q = parsed[tc]
+                self.resolved_names[sym] = {
+                    "symbol": sym,
+                    "name": q["name"],
+                    "market": q["market"],
+                    "industry": "ETF基金" if is_etf_symbol(sym) else "",
+                }
+                return q
+
+            # Fallback to Sina HQ
+            s_resp = client.get(
+                f"https://hq.sinajs.cn/list={tc}",
+                headers={**_HEADERS, "Referer": "https://finance.sina.com.cn"},
+            )
+            s_resp.raise_for_status()
+            s_parsed = parse_sina_quote_text(_decode_cn_response(s_resp.content))
+            if tc in s_parsed and s_parsed[tc]["price"] > 0:
+                q = s_parsed[tc]
+                self.resolved_names[sym] = {
+                    "symbol": sym,
+                    "name": q["name"],
+                    "market": q["market"],
+                    "industry": "ETF基金" if is_etf_symbol(sym) else "",
+                }
+                return q
+
+        raise RuntimeError(f"Tencent/Sina quote unavailable for {tc}")
+
+    def resolve_stock_info(self, symbol: str) -> dict[str, Any] | None:
+        sym = symbol.strip()
+        if sym in self.resolved_names:
+            return self.resolved_names[sym]
+        try:
+            q = self.fetch_quote(sym)
+            return {
+                "symbol": sym,
+                "name": q["name"],
+                "market": q["market"],
+                "industry": "ETF基金" if is_etf_symbol(sym) else "",
+            }
+        except Exception as exc:
+            logger.debug("Tencent resolve_stock_info failed for %s: %s", sym, exc)
+            return None
+
+    def fetch_indices(self) -> list[dict[str, Any]]:
+        specs = [
+            ("sh000001", "000001", "上证指数"),
+            ("sz399001", "399001", "深证成指"),
+            ("sz399006", "399006", "创业板指"),
+            ("sh000688", "000688", "科创50"),
+            ("sh000300", "000300", "沪深300"),
+        ]
+        codes = ",".join(tc for tc, _, _ in specs)
+        with self._client() as client:
+            resp = client.get(f"https://qt.gtimg.cn/q={codes}")
+            resp.raise_for_status()
+            parsed = parse_tencent_quote_text(_decode_cn_response(resp.content))
+
+        results: list[dict[str, Any]] = []
+        for tc, sym, fallback_name in specs:
+            item = parsed.get(tc)
+            if not item or item["price"] <= 0:
+                continue
+            results.append(
+                {
+                    "symbol": sym,
+                    "name": item["name"] or fallback_name,
+                    "price": round(item["price"], 2),
+                    "change": round(item["change"], 2),
+                    "pct_chg": round(item["pct_chg"], 2),
+                    "amount": item["amount"],
+                }
+            )
+        if not results:
+            raise RuntimeError("Tencent returned empty index quotes")
+        return results
+
+    def fetch_kline(self, symbol: str, period: str = "daily", count: int = 120) -> list[dict[str, Any]]:
+        sym = symbol.strip()
+        tc = to_tencent_symbol(sym)
+        p_map = {"daily": "day", "weekly": "week", "monthly": "month"}
+        p_key = p_map.get(period, "day")
+        req_count = max(count, 60)
+
+        with self._client(timeout=5.5) as client:
+            raw_url = f"https://web.ifzq.gtimg.cn/appstock/app/fqkline/get?param={tc},{p_key},,,{req_count},"
+            resp = client.get(raw_url)
+            resp.raise_for_status()
+            raw_json = resp.json()
+
+            hfq_json: dict[str, Any] | None = None
+            if period == "daily" and not is_etf_symbol(sym):
+                try:
+                    hfq_url = (
+                        f"https://web.ifzq.gtimg.cn/appstock/app/fqkline/get"
+                        f"?param={tc},{p_key},,,{req_count},hfq"
+                    )
+                    h_resp = client.get(hfq_url)
+                    if h_resp.status_code == 200:
+                        hfq_json = h_resp.json()
+                except Exception as exc:
+                    logger.debug("Tencent HFQ optional fetch skipped for %s: %s", tc, exc)
+
+        bars, resolved = parse_tencent_kline_payload(
+            raw_json, symbol=sym, period=period, tc_code=tc, hfq_payload=hfq_json
+        )
+        if resolved and resolved.get("name"):
+            self.resolved_names[sym] = resolved
+        if not bars:
+            raise RuntimeError(f"Tencent K-line returned empty bars for {tc}")
+        return bars[-count:]
+
+    def fetch_core_bid_ask(self, symbol: str) -> dict[str, Any] | None:
+        q = self.fetch_quote(symbol)
+        return {
+            "symbol": q["symbol"],
+            "bid1": q["bid1"],
+            "bid1_vol": q["bid1_vol"],
+            "ask1": q["ask1"],
+            "ask1_vol": q["ask1_vol"],
+            "data_source": q["data_source"],
+        }
+
+    # Endpoints below are not served by Tencent qt/fqkline directly -> raise so manager falls back to AKShare/TDX
+    def fetch_market_breadth(self) -> dict[str, Any]:
+        raise NotImplementedError("Market breadth uses AKShare/TDX")
+
+    def fetch_news(self, limit: int = 30) -> list[dict[str, Any]]:
+        raise NotImplementedError("News uses AKShare CLS")
+
+    def fetch_capital_flow(self, symbol: str) -> dict[str, Any]:
+        raise NotImplementedError("Capital flow uses AKShare/TDX")
+
+    def fetch_pre_auction_ticks(self, symbol: str, trade_date: date) -> list[dict[str, Any]]:
+        raise NotImplementedError("Pre-auction ticks use AKShare/TDX")
+
+    def fetch_auction_market_stats(self, trade_date: date) -> dict[str, Any]:
+        raise NotImplementedError("Auction market stats use AKShare/TDX")
+
+    def fetch_closing_auction_anomalies(
+        self, symbols: list[str], trade_date: date
+    ) -> list[dict[str, Any]]:
+        raise NotImplementedError("Closing anomalies use AKShare/TDX")

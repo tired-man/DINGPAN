@@ -60,13 +60,31 @@ npm run dev
 ### 5. 多机共享远程 PostgreSQL（Supabase / Neon）
 在 `.env` 中将 `DATABASE_URL` 指向同一个 PostgreSQL 实例，**仅在一台采集主机设置 `ENABLE_SCHEDULER=true`**，其余客户端主机设置 `ENABLE_SCHEDULER=false` 以防重复抓取写入。
 
-### 6. 本地同花顺导出文件监听同步（可选）
+### 6. 本地同花顺 / 通达信自选文件监听同步（可选）
 ```bash
+# 监听同花顺导出文件或通达信 T0002/blocknew/ZXG.blk
 python3 scripts/local_watchlist_sync.py \
   --watch ~/Desktop/ths_watchlist.txt \
   --api http://127.0.0.1:8000 \
   --group "同花顺自动同步"
 ```
+
+### 7. 接入通达信 (TDX) 行情数据（支持本地目录直读 & 远程 HTTP 桥接）
+系统支持在 `auto` 模式下优先读取通达信数据（`TDX -> 腾讯/新浪快速源 -> AKShare -> 缓存/Mock`），原生支持 A 股（2 位小数）与沪深 ETF（如 `588710`，3 位小数）：
+
+1. **方式 A：本机 / Docker 挂载目录直读（纯 Python 二进制解析，零额外依赖）**
+   在 `.env` 中设置 `TDX_DATA_DIR=/mnt/c/new_tdx`（或通达信 `vipdoc` 目录路径），直接读取 `vipdoc/{sh,sz,bj}/lday/*.day` 日线与 `T0002/hq_cache/*.tnf` 证券简称表。
+2. **方式 B：远程 / Cloud Run 接入（在装有通达信的电脑启动轻量桥接服务）**
+   ```bash
+   # 本地电脑运行（仅需 Python 标准库；若额外安装 `pip install pytdx` 可同时启用实时盘口与五档行情）
+   python3 scripts/tdx_bridge.py \
+     --tdx-dir "C:\new_tdx" \
+     --host 0.0.0.0 \
+     --port 8765 \
+     --token your-tdx-secret
+   ```
+   随后在 DINGPAN 后端环境变量配置 `TDX_GATEWAY_URL=http://<Tailscale-IP或公网反代>:8765` 与 `TDX_GATEWAY_TOKEN=your-tdx-secret`（并可选设 `DATA_PROVIDER=tdx`）。
+3. **导入通达信自选板块**：在“自选同步”弹窗直接上传通达信 `T0002/blocknew/*.blk` 文件（自动识别 7 位码如 `1588710` / `0300750`）。
 
 ---
 

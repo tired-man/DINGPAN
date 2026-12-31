@@ -12,8 +12,6 @@ from contextlib import contextmanager
 from datetime import date
 from typing import Any, TypeVar
 
-import requests
-
 logger = logging.getLogger("dingpan.collectors.base")
 T = TypeVar("T")
 
@@ -34,6 +32,8 @@ def _install_scoped_requests_proxy_hook() -> None:
     with _PATCH_LOCK:
         if _REQUESTS_PATCHED:
             return
+        import requests
+
         original_merge = requests.Session.merge_environment_settings
 
         def _scoped_merge(self, url, proxies, stream, verify, cert):

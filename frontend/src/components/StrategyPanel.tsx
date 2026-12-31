@@ -328,25 +328,27 @@ export function StrategyPanel({
         )}
 
         {/* Key Levels + Structured Reasoning Card */}
-        {analysis && (
+        {analysis && (() => {
+          const prec = analysis.stock.price_precision ?? (analysis.stock.asset_type === "etf" ? 3 : 2);
+          return (
           <div className="space-y-2">
             <div className="grid grid-cols-3 gap-1.5 text-[11px] tabular-nums">
               <div className="bg-terminal-bg border border-terminal-border rounded p-2">
                 <div className="text-[10px] text-terminal-muted">关键支撑位</div>
                 <div className="font-mono font-semibold text-sky-300 mt-0.5">
-                  {analysis.key_levels.support_levels[0]?.toFixed(2) ?? "-"}
+                  {analysis.key_levels.support_levels[0]?.toFixed(prec) ?? "-"}
                 </div>
               </div>
               <div className="bg-terminal-bg border border-terminal-border rounded p-2">
                 <div className="text-[10px] text-terminal-muted">上方阻力位</div>
                 <div className="font-mono font-semibold text-amber-300 mt-0.5">
-                  {analysis.key_levels.resistance_levels[0]?.toFixed(2) ?? "-"}
+                  {analysis.key_levels.resistance_levels[0]?.toFixed(prec) ?? "-"}
                 </div>
               </div>
               <div className="bg-terminal-bg border border-terminal-border rounded p-2">
                 <div className="text-[10px] text-terminal-muted">逻辑失效位</div>
                 <div className={`font-mono font-semibold mt-0.5 ${palette.downText}`}>
-                  {analysis.key_levels.invalidation_level?.toFixed(2) ?? "-"}
+                  {analysis.key_levels.invalidation_level?.toFixed(prec) ?? "-"}
                 </div>
               </div>
             </div>
@@ -360,7 +362,8 @@ export function StrategyPanel({
               </p>
             </div>
           </div>
-        )}
+          );
+        })()}
 
         {/* Quick Review Notes */}
         <div className="border-t border-terminal-border pt-3 space-y-2">

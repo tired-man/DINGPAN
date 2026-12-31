@@ -30,7 +30,10 @@ def health_check() -> dict:
         "data_source": {
             "status": runtime_state.data_status,
             "provider": runtime_state.active_provider,
+            "configured_provider": settings.data_provider,
             "mode": settings.data_mode,
+            "tdx_mode": settings.tdx_mode,
+            "tdx_configured": settings.tdx_configured,
             "tushare_configured": bool(settings.tushare_token.strip()),
             "data_proxy_configured": bool(settings.data_proxy_url.strip()),
             "last_update": (

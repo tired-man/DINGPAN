@@ -92,39 +92,113 @@ SEED_STOCKS: list[tuple[str, str, str, str]] = [
     ("688981", "中芯国际", "SH", "晶圆代工"),
     ("835185", "贝特瑞", "BJ", "锂电材料"),
     ("430047", "诺思兰德", "BJ", "生物医药"),
+    # Popular Shanghai / Shenzhen ETFs (3-decimal pricing)
+    ("588710", "科创半导体设备ETF", "SH", "ETF-科创半导体"),
+    ("588000", "科创50ETF", "SH", "ETF-科创宽基"),
+    ("588200", "科创芯片ETF", "SH", "ETF-科创芯片"),
+    ("588080", "科创板50ETF", "SH", "ETF-科创宽基"),
+    ("510300", "沪深300ETF", "SH", "ETF-宽基"),
+    ("510050", "上证50ETF", "SH", "ETF-宽基"),
+    ("510500", "中证500ETF", "SH", "ETF-宽基"),
+    ("512100", "中证1000ETF", "SH", "ETF-宽基"),
+    ("512480", "半导体ETF", "SH", "ETF-半导体"),
+    ("512880", "证券ETF", "SH", "ETF-证券"),
+    ("512010", "医药ETF", "SH", "ETF-医药"),
+    ("515030", "新能源车ETF", "SH", "ETF-新能源"),
+    ("515880", "通信ETF", "SH", "ETF-通信"),
+    ("560010", "中证1000ETF指数", "SH", "ETF-宽基"),
+    ("159915", "创业板ETF", "SZ", "ETF-创业板"),
+    ("159995", "芯片ETF", "SZ", "ETF-半导体"),
+    ("159819", "人工智能ETF", "SZ", "ETF-人工智能"),
+    ("159949", "创业板50ETF", "SZ", "ETF-创业板"),
+    ("159928", "消费ETF", "SZ", "ETF-大消费"),
 ]
 
 SEED_MAP: dict[str, tuple[str, str, str]] = {
     sym: (name, mkt, ind) for sym, name, mkt, ind in SEED_STOCKS
 }
 
+VALID_CN_PREFIXES = (
+    # SH equities
+    "600", "601", "603", "605", "688", "689",
+    # SH ETFs & LOFs
+    "501", "502", "506", "510", "511", "512", "513", "515", "516", "517", "518",
+    "560", "561", "562", "563", "588", "589",
+    # SZ equities
+    "000", "001", "002", "003", "300", "301",
+    # SZ ETFs & LOFs
+    "159", "150", "160", "161", "162", "163", "164", "165", "166", "167", "168", "169",
+    # BJ equities
+    "430", "830", "831", "832", "833", "834", "835", "836", "837", "838", "839",
+    "870", "871", "872", "873", "920",
+)
+
+
+def is_etf_symbol(symbol: str) -> bool:
+    """Return True if a 6-digit code is a Shanghai/Shenzhen exchange-traded fund (ETF/LOF)."""
+    s = symbol.strip()
+    return len(s) == 6 and s.isdigit() and s.startswith(("50", "51", "56", "58", "15", "16"))
+
+
+def asset_type_for_symbol(symbol: str) -> str:
+    return "etf" if is_etf_symbol(symbol) else "stock"
+
+
+def price_precision_for_symbol(symbol: str) -> int:
+    """ETFs trade at 0.001 RMB ticks (3 decimals); A-share equities trade at 0.01 RMB (2 decimals)."""
+    return 3 if is_etf_symbol(symbol) else 2
+
+
+def is_valid_cn_security_code(symbol: str) -> bool:
+    s = symbol.strip()
+    return len(s) == 6 and s.isdigit() and s.startswith(VALID_CN_PREFIXES)
+
 
 def infer_market(symbol: str) -> str:
+    """Infer exchange market (SH/SZ/BJ) for A-share equities and ETFs."""
     s = symbol.strip()
-    if s.startswith(("6", "9")):
-        return "SH"
     if s.startswith(("4", "8", "92")):
         return "BJ"
+    if s.startswith(("5", "6", "9")):
+        return "SH"
     return "SZ"
 
 
 def limit_pct_for_symbol(symbol: str, name: str = "") -> float:
-    """Return daily price limit percentage (5, 10, 20, or 30) for an A-share stock."""
+    """Return daily price limit percentage (5, 10, 20, or 30) for an A-share equity or ETF."""
     upper_name = (name or "").upper()
     if "ST" in upper_name:
         return 5.0
     s = symbol.strip()
-    if s.startswith(("300", "301", "688", "689")):
+    if s.startswith(("300", "301", "688", "689", "588", "589")):
+        return 20.0
+    if is_etf_symbol(s) and any(k in (name or "") for k in ("科创", "创业", "双创")):
         return 20.0
     if s.startswith(("4", "8", "92")):
         return 30.0
     return 10.0
 
 
+def enrich_stock_info(info: dict) -> dict:
+    sym = str(info["symbol"]).strip()
+    name = str(info.get("name") or sym).strip()
+    mkt = str(info.get("market") or infer_market(sym)).strip()
+    return {
+        "symbol": sym,
+        "name": name,
+        "market": mkt,
+        "industry": str(info.get("industry") or ""),
+        "asset_type": asset_type_for_symbol(sym),
+        "price_precision": price_precision_for_symbol(sym),
+        "limit_pct": limit_pct_for_symbol(sym, name),
+    }
+
+
 def ensure_stock_directory_seeded(db: Session) -> int:
-    """Seed stock_directory with curated A-share stocks if empty."""
+    """Seed stock_directory with curated A-share stocks & ETFs without overwriting live names."""
     count = db.scalar(select(func.count()).select_from(StockDirectory)) or 0
-    if count >= len(SEED_STOCKS):
+    has_etf_seed = db.get(StockDirectory, "588710") is not None
+    if count >= len(SEED_STOCKS) and has_etf_seed:
         return count
     now = now_shanghai()
     rows = [
@@ -142,25 +216,71 @@ def ensure_stock_directory_seeded(db: Session) -> int:
         StockDirectory,
         rows,
         index_elements=["symbol"],
-        update_columns=["name", "market", "industry", "updated_at"],
+        do_nothing=True,
     )
     db.commit()
     return db.scalar(select(func.count()).select_from(StockDirectory)) or len(rows)
+
+
+def upsert_stock_directory_entry(
+    db: Session,
+    symbol: str,
+    name: str,
+    market: str | None = None,
+    industry: str = "",
+) -> dict:
+    """Persist a live-resolved stock/ETF name into stock_directory and backfill placeholder watchlist names."""
+    from app.db.models import Watchlist
+
+    sym = symbol.strip()
+    clean_name = (name or "").strip()
+    mkt = (market or infer_market(sym)).strip().upper()
+    if not clean_name or clean_name == sym:
+        return enrich_stock_info({"symbol": sym, "name": sym, "market": mkt, "industry": industry})
+
+    now = now_shanghai()
+    existing = db.get(StockDirectory, sym)
+    eff_industry = industry or (existing.industry if existing else ("ETF基金" if is_etf_symbol(sym) else ""))
+    upsert_rows(
+        db,
+        StockDirectory,
+        [
+            {
+                "symbol": sym,
+                "name": clean_name[:64],
+                "market": mkt[:8],
+                "industry": eff_industry[:64],
+                "updated_at": now,
+            }
+        ],
+        index_elements=["symbol"],
+        update_columns=["name", "market", "industry", "updated_at"],
+    )
+    # Also fix any Watchlist row that previously saved raw code as placeholder name or wrong market
+    wl = db.scalar(select(Watchlist).where(Watchlist.symbol == sym))
+    if wl and (wl.name == sym or wl.market != mkt):
+        wl.name = clean_name[:64]
+        wl.market = mkt[:8]
+        wl.updated_at = now
+    db.commit()
+    return enrich_stock_info({"symbol": sym, "name": clean_name, "market": mkt, "industry": eff_industry})
 
 
 def lookup_stock(db: Session, symbol: str) -> dict | None:
     sym = symbol.strip()
     row = db.get(StockDirectory, sym)
     if row:
-        return {
-            "symbol": row.symbol,
-            "name": row.name,
-            "market": row.market,
-            "industry": row.industry,
-        }
+        return enrich_stock_info(
+            {
+                "symbol": row.symbol,
+                "name": row.name,
+                "market": row.market,
+                "industry": row.industry,
+            }
+        )
     if sym in SEED_MAP:
         name, mkt, ind = SEED_MAP[sym]
-        return {"symbol": sym, "name": name, "market": mkt, "industry": ind}
+        return enrich_stock_info({"symbol": sym, "name": name, "market": mkt, "industry": ind})
     return None
 
 
@@ -170,15 +290,17 @@ def lookup_by_name(db: Session, name: str) -> dict | None:
         return None
     row = db.scalar(select(StockDirectory).where(StockDirectory.name == cleaned))
     if row:
-        return {
-            "symbol": row.symbol,
-            "name": row.name,
-            "market": row.market,
-            "industry": row.industry,
-        }
+        return enrich_stock_info(
+            {
+                "symbol": row.symbol,
+                "name": row.name,
+                "market": row.market,
+                "industry": row.industry,
+            }
+        )
     for sym, nm, mkt, ind in SEED_STOCKS:
         if nm == cleaned:
-            return {"symbol": sym, "name": nm, "market": mkt, "industry": ind}
+            return enrich_stock_info({"symbol": sym, "name": nm, "market": mkt, "industry": ind})
     return None
 
 
@@ -203,11 +325,13 @@ def search_stocks(db: Session, query: str, limit: int = 20) -> list[dict]:
         )
     rows = db.scalars(stmt).all()
     return [
-        {
-            "symbol": r.symbol,
-            "name": r.name,
-            "market": r.market,
-            "industry": r.industry,
-        }
+        enrich_stock_info(
+            {
+                "symbol": r.symbol,
+                "name": r.name,
+                "market": r.market,
+                "industry": r.industry,
+            }
+        )
         for r in rows
     ]

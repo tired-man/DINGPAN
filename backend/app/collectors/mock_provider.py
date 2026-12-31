@@ -9,7 +9,13 @@ from datetime import date, datetime, timedelta
 from typing import Any
 
 from app.collectors.base import MarketDataAdapter
-from app.collectors.stock_directory import SEED_MAP, infer_market, limit_pct_for_symbol
+from app.collectors.stock_directory import (
+    SEED_MAP,
+    infer_market,
+    is_etf_symbol,
+    limit_pct_for_symbol,
+    price_precision_for_symbol,
+)
 from app.timezone import SHANGHAI_TZ, now_shanghai, recent_trading_days
 
 
@@ -36,10 +42,17 @@ def _base_price_for_symbol(symbol: str) -> float:
         "300502": 118.2,
         "600030": 29.5,
         "002230": 51.2,
+        "588710": 1.120,
+        "588000": 1.045,
+        "588200": 1.480,
+        "510300": 3.980,
+        "159915": 2.150,
     }
     if symbol in anchors:
         return anchors[symbol]
     r = _rng(f"base_price:{symbol}")
+    if is_etf_symbol(symbol):
+        return round(r.uniform(0.75, 3.80), 3)
     return round(r.uniform(8.0, 95.0), 2)
 
 
@@ -223,6 +236,7 @@ class MockMarketAdapter(MarketDataAdapter):
         sym = symbol.strip()
         name = SEED_MAP.get(sym, (sym, infer_market(sym), ""))[0]
         limit_pct = limit_pct_for_symbol(sym, name)
+        prec = price_precision_for_symbol(sym)
         trading_days = recent_trading_days(max(count, 60))
         r = _rng(f"kline:{sym}:{period}")
 
@@ -234,7 +248,7 @@ class MockMarketAdapter(MarketDataAdapter):
         # Create a slight dividend split event ~40 days ago to make adj_factor realistic
         split_idx = max(10, len(trading_days) - 42)
         for i, td in enumerate(trading_days):
-            pre_close = round(price, 2)
+            pre_close = round(price, prec)
             if i == split_idx:
                 # Simulate a small cash dividend ex-right effect on adj_factor
                 adj_factor = round(adj_factor * 1.025, 6)
@@ -250,17 +264,17 @@ class MockMarketAdapter(MarketDataAdapter):
             ret = max(-max_r, min(max_r, raw_ret))
 
             gap = max(-max_r * 0.6, min(max_r * 0.6, r.gauss(0.001, 0.009)))
-            open_p = round(pre_close * (1.0 + gap), 2)
-            close_p = round(pre_close * (1.0 + ret), 2)
-            limit_up_p = round(pre_close * (1.0 + max_r), 2)
-            limit_down_p = round(pre_close * (1.0 - max_r), 2)
+            open_p = round(pre_close * (1.0 + gap), prec)
+            close_p = round(pre_close * (1.0 + ret), prec)
+            limit_up_p = round(pre_close * (1.0 + max_r), prec)
+            limit_down_p = round(pre_close * (1.0 - max_r), prec)
             open_p = max(limit_down_p, min(limit_up_p, open_p))
             close_p = max(limit_down_p, min(limit_up_p, close_p))
 
             spread_hi = abs(r.gauss(0.012, 0.008))
             spread_lo = abs(r.gauss(0.012, 0.008))
-            high_p = min(limit_up_p, round(max(open_p, close_p) * (1.0 + spread_hi), 2))
-            low_p = max(limit_down_p, round(min(open_p, close_p) * (1.0 - spread_lo), 2))
+            high_p = min(limit_up_p, round(max(open_p, close_p) * (1.0 + spread_hi), prec))
+            low_p = max(limit_down_p, round(min(open_p, close_p) * (1.0 - spread_lo), prec))
 
             pct_chg = round((close_p / pre_close - 1.0) * 100.0, 2) if pre_close > 0 else 0.0
             amplitude = round((high_p - low_p) / pre_close * 100.0, 2) if pre_close > 0 else 0.0

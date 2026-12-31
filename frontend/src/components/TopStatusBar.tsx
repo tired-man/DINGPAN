@@ -327,13 +327,13 @@ export function TopStatusBar({
                     }
                   }
                 }}
-                placeholder="搜代码/简称/板块 (如 300750)"
+                placeholder="搜代码/ETF/简称 (如 588710)"
                 className="bg-transparent text-xs text-slate-100 placeholder-slate-500 w-44 focus:outline-none"
               />
             </div>
 
             {openSearch && results.length > 0 && (
-              <div className="absolute right-0 mt-1 w-72 panel shadow-2xl z-50 max-h-72 overflow-y-auto py-1">
+              <div className="absolute right-0 mt-1 w-80 panel shadow-2xl z-50 max-h-72 overflow-y-auto py-1">
                 {results.map((item) => (
                   <button
                     key={item.symbol}
@@ -343,13 +343,20 @@ export function TopStatusBar({
                       setQuery("");
                       setOpenSearch(false);
                     }}
-                    className="w-full px-3 py-2 text-left hover:bg-terminal-hover flex items-center justify-between text-xs"
+                    className="w-full px-3 py-2 text-left hover:bg-terminal-hover flex items-center justify-between gap-2 text-xs"
                   >
-                    <div>
-                      <span className="font-mono font-semibold text-sky-300 mr-2">{item.symbol}</span>
-                      <span className="text-slate-100 font-medium">{item.name}</span>
+                    <div className="flex items-center gap-1.5 min-w-0">
+                      <span className="font-mono font-semibold text-sky-300 shrink-0">{item.symbol}</span>
+                      <span className="text-slate-100 font-medium truncate">{item.name}</span>
+                      {item.asset_type === "etf" && (
+                        <span className="text-[10px] font-mono px-1 rounded bg-sky-500/15 text-sky-300 border border-sky-500/30 shrink-0">
+                          ETF
+                        </span>
+                      )}
                     </div>
-                    <span className="text-[11px] text-terminal-muted">{item.industry || item.market}</span>
+                    <span className="text-[11px] text-terminal-muted shrink-0">
+                      {item.market} · {item.industry || (item.asset_type === "etf" ? "基金" : "A股")}
+                    </span>
                   </button>
                 ))}
               </div>

@@ -1,5 +1,6 @@
 import http from "node:http";
 import net from "node:net";
+import tls from "node:tls";
 import { URL } from "node:url";
 import next from "next";
 
@@ -16,7 +17,7 @@ app.prepare().then(() => {
     handle(req, res);
   });
 
-  // Same-origin WebSocket proxy for /ws/* -> backend (supports local, Tailscale & single-port proxies)
+  // Same-origin WebSocket proxy for /ws/* -> backend (supports both local HTTP & Cloud Run HTTPS)
   server.on("upgrade", (req, socket, head) => {
     const reqUrl = req.url || "/";
     if (!reqUrl.startsWith("/ws/")) {
@@ -24,18 +25,24 @@ app.prepare().then(() => {
       return;
     }
 
+    const isTls = backendUrl.protocol === "https:";
     const targetHost = backendUrl.hostname;
-    const targetPort = parseInt(backendUrl.port || (backendUrl.protocol === "https:" ? "443" : "80"), 10);
+    const targetPort = parseInt(backendUrl.port || (isTls ? "443" : "80"), 10);
 
-    const proxySocket = net.connect(targetPort, targetHost, () => {
+    const onConnect = () => {
       const headers = Object.entries(req.headers)
         .filter(([k]) => k.toLowerCase() !== "host")
         .map(([k, v]) => `${k}: ${Array.isArray(v) ? v.join(", ") : v ?? ""}`)
         .join("\r\n");
 
+      const hostHeader =
+        (isTls && targetPort === 443) || (!isTls && targetPort === 80)
+          ? targetHost
+          : `${targetHost}:${targetPort}`;
+
       const upgradeReq =
         `GET ${reqUrl} HTTP/1.1\r\n` +
-        `Host: ${targetHost}:${targetPort}\r\n` +
+        `Host: ${hostHeader}\r\n` +
         `${headers}\r\n\r\n`;
 
       proxySocket.write(upgradeReq);
@@ -44,7 +51,11 @@ app.prepare().then(() => {
       }
       proxySocket.pipe(socket);
       socket.pipe(proxySocket);
-    });
+    };
+
+    const proxySocket = isTls
+      ? tls.connect({ host: targetHost, port: targetPort, servername: targetHost }, onConnect)
+      : net.connect(targetPort, targetHost, onConnect);
 
     proxySocket.on("error", () => {
       socket.destroy();

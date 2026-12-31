@@ -1,7 +1,7 @@
 "use client";
 
 import { useEffect, useRef, useState } from "react";
-import { Star, TrendingDown, TrendingUp } from "lucide-react";
+import { AlertTriangle, Star, TrendingDown, TrendingUp } from "lucide-react";
 import { changeTextClass, formatAmountCN, formatPct, getMarketPalette } from "@/lib/colors";
 import type { ColorSchemeMode, KLineResponse } from "@/lib/types";
 
@@ -35,6 +35,8 @@ export function KLineChart({
   const [showMarkers, setShowMarkers] = useState(true);
 
   const palette = getMarketPalette(colorScheme);
+  const prec = data?.stock.price_precision ?? (data?.stock.asset_type === "etf" ? 3 : 2);
+  const minMove = prec === 3 ? 0.001 : 0.01;
 
   useEffect(() => {
     if (!data || !data.bars.length || !chartContainerRef.current) return;
@@ -82,6 +84,7 @@ export function KLineChart({
         wickUpColor: palette.upHex,
         wickDownColor: palette.downHex,
         borderVisible: false,
+        priceFormat: { type: "price", precision: prec, minMove },
       });
 
       const candleData = data!.bars.map((b) => ({
@@ -127,6 +130,7 @@ export function KLineChart({
             priceLineVisible: false,
             lastValueVisible: false,
             crosshairMarkerVisible: false,
+            priceFormat: { type: "price", precision: prec, minMove },
           });
           line.setData(
             data!.bars
@@ -153,6 +157,7 @@ export function KLineChart({
             priceLineVisible: false,
             lastValueVisible: false,
             crosshairMarkerVisible: false,
+            priceFormat: { type: "price", precision: prec, minMove },
           });
           line.setData(
             data!.bars
@@ -247,7 +252,7 @@ export function KLineChart({
       ro?.disconnect();
       chartCleanup?.();
     };
-  }, [data, showMA, showBOLL, showLevels, showMarkers, palette.upHex, palette.downHex]);
+  }, [data, showMA, showBOLL, showLevels, showMarkers, palette.upHex, palette.downHex, prec, minMove]);
 
   const latest = data?.latest;
   const flow = data?.capital_flow;
@@ -256,22 +261,28 @@ export function KLineChart({
     <section className="panel flex flex-col overflow-hidden">
       {/* Stock Header */}
       <div className="panel-header px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2">
-        <div className="flex items-baseline gap-2.5">
+        <div className="flex flex-wrap items-baseline gap-2">
           <h2 className="text-base font-bold text-slate-100">
             {data?.stock.name || "加载中..."}
           </h2>
           <span className="font-mono text-xs text-sky-400 font-semibold">
+            {data?.stock.market ? `${data.stock.market}.` : ""}
             {data?.stock.symbol}
           </span>
+          {data?.stock.asset_type === "etf" && (
+            <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-sky-500/15 border border-sky-500/40 text-sky-300 font-semibold">
+              ETF · {data.stock.limit_pct ?? 10}%
+            </span>
+          )}
           {data?.stock.industry && (
             <span className="text-[11px] px-1.5 py-0.5 rounded bg-terminal-bg border border-terminal-border text-slate-400">
               {data.stock.industry}
             </span>
           )}
           {latest && (
-            <div className="flex items-baseline gap-2 pl-2 tabular-nums">
+            <div className="flex items-baseline gap-2 pl-1 tabular-nums">
               <span className={`font-mono text-lg font-bold ${changeTextClass(latest.pct_chg, colorScheme)}`}>
-                {latest.close.toFixed(2)}
+                {latest.close.toFixed(prec)}
               </span>
               <span className={`font-mono text-xs font-semibold ${changeTextClass(latest.pct_chg, colorScheme)}`}>
                 {formatPct(latest.pct_chg)}
@@ -355,6 +366,19 @@ export function KLineChart({
         </div>
       </div>
 
+      {/* Prominent Mock Fallback Warning Banner */}
+      {data?.data_status === "Mock" && (
+        <div
+          role="alert"
+          className="px-3.5 py-2 bg-amber-500/10 border-b border-amber-500/30 text-[11px] text-amber-200 flex items-center gap-2"
+        >
+          <AlertTriangle className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+          <span>
+            当前标的（{data.stock.symbol}）实时行情源暂不可达，已自动降级为模拟数据（Mock），价格非实盘报价；接入通达信（TDX_DATA_DIR / TDX_GATEWAY_URL）或刷新网络后即可恢复实盘行情。
+          </span>
+        </div>
+      )}
+
       {/* Lightweight Charts Canvas */}
       <div className="relative bg-[#0b1017] min-h-[410px]">
         {loading && (
@@ -372,7 +396,7 @@ export function KLineChart({
           <div className="bg-terminal-surface border border-terminal-border rounded px-2.5 py-1.5">
             <div className="text-[10px] text-terminal-muted">MA5 / MA20 / MA60</div>
             <div className="font-mono text-slate-200 mt-0.5">
-              {latest?.ma5?.toFixed(2) ?? "-"} / {latest?.ma20?.toFixed(2) ?? "-"} / {latest?.ma60?.toFixed(2) ?? "-"}
+              {latest?.ma5?.toFixed(prec) ?? "-"} / {latest?.ma20?.toFixed(prec) ?? "-"} / {latest?.ma60?.toFixed(prec) ?? "-"}
             </div>
           </div>
           <div className="bg-terminal-surface border border-terminal-border rounded px-2.5 py-1.5">

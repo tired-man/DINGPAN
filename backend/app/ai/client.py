@@ -13,7 +13,6 @@ import re
 from typing import Any
 
 import httpx
-from openai import OpenAI
 
 from app.config import get_settings
 
@@ -26,11 +25,13 @@ def _build_httpx_client() -> httpx.Client:
     return httpx.Client(proxy=proxy, timeout=45.0, trust_env=False)
 
 
-def get_fast_client() -> tuple[OpenAI | None, str]:
+def get_fast_client() -> tuple[Any | None, str]:
     settings = get_settings()
     api_key = settings.effective_fast_api_key
     if not api_key:
         return None, settings.llm_fast_model
+    from openai import OpenAI
+
     client = OpenAI(
         api_key=api_key,
         base_url=settings.effective_fast_base_url,
@@ -40,11 +41,13 @@ def get_fast_client() -> tuple[OpenAI | None, str]:
     return client, settings.llm_fast_model
 
 
-def get_reasoning_client() -> tuple[OpenAI | None, str]:
+def get_reasoning_client() -> tuple[Any | None, str]:
     settings = get_settings()
     api_key = settings.llm_api_key.strip()
     if not api_key:
         return None, settings.llm_reasoning_model
+    from openai import OpenAI
+
     client = OpenAI(
         api_key=api_key,
         base_url=settings.llm_base_url.strip(),

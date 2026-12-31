@@ -4,23 +4,40 @@ from __future__ import annotations
 
 import hashlib
 import logging
+import math
 from datetime import date, datetime, timedelta
 from typing import Any
 
-import akshare as ak
-import pandas as pd
-
 from app.collectors.base import MarketDataAdapter, run_with_backoff, scoped_data_proxy
-from app.collectors.stock_directory import infer_market, limit_pct_for_symbol
+from app.collectors.stock_directory import (
+    infer_market,
+    is_etf_symbol,
+    limit_pct_for_symbol,
+    price_precision_for_symbol,
+)
 from app.config import get_settings
 from app.timezone import SHANGHAI_TZ, now_shanghai, today_shanghai
 
 logger = logging.getLogger("dingpan.collectors.akshare")
 
 
+def _get_ak():
+    import akshare as ak
+
+    return ak
+
+
+def _get_pd():
+    import pandas as pd
+
+    return pd
+
+
 def _safe_float(val: Any, default: float = 0.0) -> float:
     try:
-        if val is None or (isinstance(val, float) and pd.isna(val)):
+        if val is None:
+            return default
+        if isinstance(val, float) and (math.isnan(val) or math.isinf(val)):
             return default
         return float(str(val).replace("%", "").replace(",", "").strip())
     except (ValueError, TypeError):
@@ -28,7 +45,7 @@ def _safe_float(val: Any, default: float = 0.0) -> float:
 
 
 class AKShareAdapter(MarketDataAdapter):
-    """Default free A-share data collector using AKShare."""
+    """Default free A-share data collector using AKShare (lazily imported)."""
 
     name = "akshare"
 
@@ -38,6 +55,7 @@ class AKShareAdapter(MarketDataAdapter):
             return run_with_backoff(fn, retries=1, base_delay=0.35, max_delay=2.0)
 
     def fetch_indices(self) -> list[dict[str, Any]]:
+        ak = _get_ak()
         target_codes = {
             "000001": "上证指数",
             "399001": "深证成指",
@@ -72,6 +90,8 @@ class AKShareAdapter(MarketDataAdapter):
         return results
 
     def fetch_market_breadth(self) -> dict[str, Any]:
+        ak = _get_ak()
+        pd = _get_pd()
         td = today_shanghai()
         td_str = td.strftime("%Y%m%d")
 
@@ -134,6 +154,7 @@ class AKShareAdapter(MarketDataAdapter):
         }
 
     def fetch_news(self, limit: int = 30) -> list[dict[str, Any]]:
+        ak = _get_ak()
         cls_fn = getattr(ak, "stock_news_global_cls", None) or getattr(ak, "stock_info_global_cls")
         df = self._call(lambda: cls_fn(symbol="全部"))
         if df is None or df.empty:
@@ -175,6 +196,7 @@ class AKShareAdapter(MarketDataAdapter):
         return items
 
     def fetch_kline(self, symbol: str, period: str = "daily", count: int = 120) -> list[dict[str, Any]]:
+        ak = _get_ak()
         sym = symbol.strip()
         end_d = today_shanghai()
         lookback_days = max(count * 2, 220) if period == "daily" else max(count * 10, 900)
@@ -182,7 +204,11 @@ class AKShareAdapter(MarketDataAdapter):
         start_str = start_d.strftime("%Y%m%d")
         end_str = end_d.strftime("%Y%m%d")
 
-        hist_fn = getattr(ak, "stock_zh_a_hist_em", None) or getattr(ak, "stock_zh_a_hist")
+        if is_etf_symbol(sym):
+            hist_fn = getattr(ak, "fund_etf_hist_em", None) or getattr(ak, "stock_zh_a_hist_em")
+        else:
+            hist_fn = getattr(ak, "stock_zh_a_hist_em", None) or getattr(ak, "stock_zh_a_hist")
+
         raw_df = self._call(
             lambda: hist_fn(
                 symbol=sym, period=period, start_date=start_str, end_date=end_str, adjust=""
@@ -211,6 +237,7 @@ class AKShareAdapter(MarketDataAdapter):
             logger.debug("HFQ K-line fallback to raw for %s: %s", sym, exc)
 
         limit_pct = limit_pct_for_symbol(sym)
+        prec = price_precision_for_symbol(sym)
         max_r = limit_pct / 100.0
         bars: list[dict[str, Any]] = []
         prev_close: float | None = None
@@ -227,8 +254,8 @@ class AKShareAdapter(MarketDataAdapter):
 
             hfq_vals = hfq_map.get(dkey, (open_p, high_p, low_p, close_p))
             adj_factor = round(hfq_vals[3] / close_p, 6) if close_p > 0 else 1.0
-            limit_up_p = round(prev_close * (1 + max_r - 0.002), 2)
-            limit_down_p = round(prev_close * (1 - max_r + 0.002), 2)
+            limit_up_p = round(prev_close * (1 + max_r - 0.002), prec)
+            limit_down_p = round(prev_close * (1 - max_r + 0.002), prec)
 
             bars.append(
                 {
@@ -261,6 +288,7 @@ class AKShareAdapter(MarketDataAdapter):
         return bars
 
     def fetch_capital_flow(self, symbol: str) -> dict[str, Any]:
+        ak = _get_ak()
         sym = symbol.strip()
         mkt = infer_market(sym).lower()
         flow_fn = getattr(ak, "stock_fund_flow_individual_hist_em", None) or getattr(
@@ -289,6 +317,7 @@ class AKShareAdapter(MarketDataAdapter):
 
     def fetch_pre_auction_ticks(self, symbol: str, trade_date: date) -> list[dict[str, Any]]:
         """Fetch 9:15-9:25 pre-market auction minute bars via AKShare stock_zh_a_hist_pre_min_em."""
+        ak = _get_ak()
         sym = symbol.strip()
         df = self._call(
             lambda: ak.stock_zh_a_hist_pre_min_em(
@@ -331,6 +360,7 @@ class AKShareAdapter(MarketDataAdapter):
 
     def fetch_core_bid_ask(self, symbol: str) -> dict[str, Any] | None:
         """Strictly restricted to core auction watchlist (<= 20 symbols)."""
+        ak = _get_ak()
         sym = symbol.strip()
         df = self._call(lambda: ak.stock_bid_ask_em(symbol=sym))
         if df is None or df.empty:
@@ -346,6 +376,8 @@ class AKShareAdapter(MarketDataAdapter):
         }
 
     def fetch_auction_market_stats(self, trade_date: date) -> dict[str, Any]:
+        ak = _get_ak()
+        pd = _get_pd()
         spot_df = self._call(ak.stock_zh_a_spot_em)
         if spot_df is None or spot_df.empty:
             raise RuntimeError("AKShare spot empty for auction market stats")
@@ -383,6 +415,7 @@ class AKShareAdapter(MarketDataAdapter):
     def fetch_closing_auction_anomalies(
         self, symbols: list[str], trade_date: date
     ) -> list[dict[str, Any]]:
+        ak = _get_ak()
         results: list[dict[str, Any]] = []
         for sym in symbols[:20]:
             try:
@@ -419,6 +452,7 @@ class AKShareAdapter(MarketDataAdapter):
         return results
 
     def fetch_stock_directory(self) -> list[dict[str, str]]:
+        ak = _get_ak()
         df = self._call(ak.stock_info_a_code_name)
         if df is None or df.empty:
             return []

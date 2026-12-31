@@ -15,7 +15,16 @@ interface SettingsModalProps {
 
 interface HealthInfo {
   database: { connected: boolean; dialect: string };
-  data_source: { status: string; provider: string; mode: string; tushare_configured: boolean; data_proxy_configured: boolean };
+  data_source: {
+    status: string;
+    provider: string;
+    configured_provider?: string;
+    mode: string;
+    tdx_mode?: string;
+    tdx_configured?: boolean;
+    tushare_configured: boolean;
+    data_proxy_configured: boolean;
+  };
   time: { timezone: string; shanghai_display: string; trading_phase_label: string };
   scheduler: { enabled: boolean; running: boolean; job_count: number };
   ai: { llm_configured: boolean; mode: string; fast_model: string; reasoning_model: string; llm_proxy_configured: boolean };
@@ -187,7 +196,17 @@ export function SettingsModal({
                 <div>时区时间：{health.time.shanghai_display}</div>
                 <div>交易时段：{health.time.trading_phase_label}</div>
                 <div>数据库：{health.database.dialect} ({health.database.connected ? "已连通" : "异常"})</div>
-                <div>数据源：{health.data_source.status} ({health.data_source.provider})</div>
+                <div>数据源：{health.data_source.status} ({health.data_source.provider} / 偏好:{health.data_source.configured_provider || "auto"})</div>
+                <div>
+                  通达信 (TDX)：
+                  {health.data_source.tdx_mode === "gateway"
+                    ? "HTTP 桥接网关已接入"
+                    : health.data_source.tdx_mode === "local_dir"
+                    ? "本地 vipdoc 目录直读"
+                    : health.data_source.tdx_mode === "gateway+local_dir"
+                    ? "网关 + 本地目录"
+                    : "未接入 (可配 TDX_GATEWAY_URL / TDX_DATA_DIR)"}
+                </div>
                 <div>调度器：{health.scheduler.enabled ? `开启 (${health.scheduler.job_count} 任务)` : "关闭 (从节点模式)"}</div>
                 <div>访问门禁：{health.auth.password_gate_enabled ? "已启用密码校验" : "开放模式"}</div>
                 <div>快讯/视觉模型：{health.ai.fast_model}</div>
