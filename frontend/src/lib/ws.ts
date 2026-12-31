@@ -59,10 +59,11 @@ export function useLiveWebSocket(
         ws.onclose = () => {
           setConnected(false);
           if (pingTimer) clearInterval(pingTimer);
-          if (!disposed && attempts < 5) {
-            attempts += 1;
-            const delay = Math.min(30000, 3000 * Math.pow(2, attempts - 1));
-            reconnectTimer = setTimeout(connect, delay);
+          if (!disposed) {
+            attempts = Math.min(attempts + 1, 8);
+            const baseDelay = Math.min(30000, 2000 * Math.pow(1.6, attempts - 1));
+            const jitter = Math.random() * 800;
+            reconnectTimer = setTimeout(connect, baseDelay + jitter);
           }
         };
         ws.onerror = () => {
@@ -73,10 +74,24 @@ export function useLiveWebSocket(
       }
     };
 
+    const handleResume = () => {
+      if (disposed) return;
+      if (document.visibilityState === "hidden") return;
+      if (!ws || ws.readyState === WebSocket.CLOSED) {
+        if (reconnectTimer) clearTimeout(reconnectTimer);
+        attempts = 0;
+        connect();
+      }
+    };
+
     connect();
+    window.addEventListener("online", handleResume);
+    document.addEventListener("visibilitychange", handleResume);
 
     return () => {
       disposed = true;
+      window.removeEventListener("online", handleResume);
+      document.removeEventListener("visibilitychange", handleResume);
       if (reconnectTimer) clearTimeout(reconnectTimer);
       if (pingTimer) clearInterval(pingTimer);
       ws?.close();

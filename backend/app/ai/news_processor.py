@@ -88,8 +88,27 @@ def _rule_tag_item(item: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+_DAILY_LLM_COUNTER: dict[str, int] = {}
+DEFAULT_NEWS_LLM_DAILY_LIMIT = 60
+
+
+def _can_consume_news_llm_quota() -> bool:
+    import os
+    from app.timezone import today_shanghai
+
+    limit = int(os.getenv("LLM_NEWS_DAILY_LIMIT", str(DEFAULT_NEWS_LLM_DAILY_LIMIT)) or 0)
+    if limit <= 0:
+        return False
+    key = today_shanghai().isoformat()
+    used = _DAILY_LLM_COUNTER.get(key, 0)
+    if used >= limit:
+        return False
+    _DAILY_LLM_COUNTER[key] = used + 1
+    return True
+
+
 def process_news_batch(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Pre-filter noise and batch-tag unprocessed news using LLM_FAST_MODEL (or rule fallback)."""
+    """Pre-filter noise and batch-tag unprocessed high-signal news using LLM_FAST_MODEL (quota-capped)."""
     if not items:
         return []
 
@@ -102,13 +121,13 @@ def process_news_batch(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
 
     # Only send keyword-relevant high-signal news to LLM_FAST_MODEL to save tokens
     settings = get_settings()
-    if settings.effective_fast_api_key:
+    if settings.effective_fast_api_key and _can_consume_news_llm_quota():
         batch_payload = []
         selected_indices = []
         for idx in unprocessed_indices[:12]:
             it = items[idx]
             text = f"{it.get('title', '')} {it.get('content', '')}"
-            if any(kw in text for kw in HIGH_IMPACT_KEYWORDS) or len(selected_indices) < 6:
+            if any(kw in text for kw in HIGH_IMPACT_KEYWORDS):
                 selected_indices.append(idx)
                 batch_payload.append(
                     {

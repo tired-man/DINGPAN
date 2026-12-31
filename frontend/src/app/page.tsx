@@ -1,28 +1,68 @@
 "use client";
 
 import { useCallback, useEffect, useState } from "react";
+import { AlertsModal } from "@/components/AlertsModal";
 import { AuctionRadar } from "@/components/AuctionRadar";
 import { AuthGate } from "@/components/AuthGate";
 import { MainWorkbench } from "@/components/MainWorkbench";
+import { MarketDepthView } from "@/components/MarketDepthView";
 import { SettingsModal } from "@/components/SettingsModal";
 import { StatsDashboard } from "@/components/StatsDashboard";
 import { type ActiveTab, TopStatusBar } from "@/components/TopStatusBar";
 import { WatchlistSyncModal } from "@/components/WatchlistSyncModal";
 import { apiFetch } from "@/lib/api";
 import type {
+  AdjustMode,
+  AlertEventItem,
   AnalysisResult,
   AuctionRadarResponse,
+  BatchQuotesResponse,
+  ChartPeriod,
   ColorSchemeMode,
   DimensionWeights,
   KLineResponse,
+  MarketDepthResponse,
   MarketOverview,
+  MinuteResponse,
   NewsItem,
+  OrderBookData,
+  OrderBookResponse,
+  PriceAlertRule,
   ReviewNote,
   StrategyPreset,
   StrategyProfileKey,
   WatchlistResponse,
 } from "@/lib/types";
 import { useLiveWebSocket } from "@/lib/ws";
+
+function playAlertChime() {
+  try {
+    const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+    if (!AudioCtx) return;
+    const ctx = new AudioCtx();
+    const now = ctx.currentTime;
+    const playTone = (freq: number, start: number, dur: number) => {
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc.type = "sine";
+      osc.frequency.setValueAtTime(freq, start);
+      gain.gain.setValueAtTime(0.001, start);
+      gain.gain.exponentialRampToValueAtTime(0.12, start + 0.02);
+      gain.gain.exponentialRampToValueAtTime(0.001, start + dur);
+      osc.connect(gain);
+      gain.connect(ctx.destination);
+      osc.start(start);
+      osc.stop(start + dur);
+    };
+    playTone(880, now, 0.14);
+    playTone(1174.66, now + 0.15, 0.22);
+    setTimeout(() => {
+      ctx.close().catch(() => {});
+    }, 600);
+  } catch {
+    // ignore autoplay restriction errors
+  }
+}
 
 export default function HomePage() {
   // Auth gate state
@@ -32,7 +72,10 @@ export default function HomePage() {
   // Navigation & modals
   const [activeTab, setActiveTab] = useState<ActiveTab>("workbench");
   const [syncModalOpen, setSyncModalOpen] = useState(false);
+  const [alertsModalOpen, setAlertsModalOpen] = useState(false);
   const [settingsModalOpen, setSettingsModalOpen] = useState(false);
+  const [activeAlertCount, setActiveAlertCount] = useState(0);
+  const [alertSoundEnabled, setAlertSoundEnabled] = useState(true);
 
   // Global user preferences
   const [colorScheme, setColorScheme] = useState<ColorSchemeMode>("red_up");
@@ -49,19 +92,27 @@ export default function HomePage() {
   // Core data states
   const [overview, setOverview] = useState<MarketOverview | null>(null);
   const [watchlist, setWatchlist] = useState<WatchlistResponse | null>(null);
+  const [quotesMap, setQuotesMap] = useState<Record<string, OrderBookData>>({});
   const [news, setNews] = useState<NewsItem[]>([]);
   const [newsMinImpact, setNewsMinImpact] = useState(1);
   const [newsWatchlistOnly, setNewsWatchlistOnly] = useState(false);
 
   const [selectedSymbol, setSelectedSymbol] = useState("300750");
-  const [klinePeriod, setKlinePeriod] = useState<"daily" | "weekly" | "monthly">("daily");
+  const [klinePeriod, setKlinePeriod] = useState<ChartPeriod>("minute");
+  const [adjustMode, setAdjustMode] = useState<AdjustMode>("qfq");
+  const [autoRefresh, setAutoRefresh] = useState(true);
   const [klineData, setKlineData] = useState<KLineResponse | null>(null);
   const [klineLoading, setKlineLoading] = useState(false);
+  const [minuteData, setMinuteData] = useState<MinuteResponse | null>(null);
+  const [minuteLoading, setMinuteLoading] = useState(false);
+  const [orderBook, setOrderBook] = useState<OrderBookResponse | null>(null);
 
   const [analysis, setAnalysis] = useState<AnalysisResult | null>(null);
   const [analyzing, setAnalyzing] = useState(false);
   const [notes, setNotes] = useState<ReviewNote[]>([]);
 
+  const [depthData, setDepthData] = useState<MarketDepthResponse | null>(null);
+  const [depthLoading, setDepthLoading] = useState(false);
   const [auctionData, setAuctionData] = useState<AuctionRadarResponse | null>(null);
   const [auctionLoading, setAuctionLoading] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
@@ -91,10 +142,35 @@ export default function HomePage() {
     setOverview(res);
   }, []);
 
+  const loadBatchQuotes = useCallback(async (symbols: string[], force = false) => {
+    if (!symbols.length) return;
+    try {
+      const res = await apiFetch<BatchQuotesResponse>("/api/market/quotes/batch", {
+        method: "POST",
+        body: JSON.stringify({ symbols: symbols.slice(0, 80), force_refresh: force }),
+      });
+      if (res.items?.length) {
+        setQuotesMap((prev) => {
+          const next = { ...prev };
+          for (const q of res.items) {
+            next[q.symbol] = q;
+          }
+          return next;
+        });
+      }
+    } catch {
+      // ignore transient quote error
+    }
+  }, []);
+
   const loadWatchlist = useCallback(async () => {
     const res = await apiFetch<WatchlistResponse>("/api/watchlist");
     setWatchlist(res);
-  }, []);
+    const syms = (res.items || []).map((x) => x.symbol);
+    if (syms.length) {
+      loadBatchQuotes(syms, false).catch(() => {});
+    }
+  }, [loadBatchQuotes]);
 
   const loadNews = useCallback(
     async (minImpact = newsMinImpact, wlOnly = newsWatchlistOnly, force = false) => {
@@ -136,19 +212,34 @@ export default function HomePage() {
   }, []);
 
   const loadKline = useCallback(
-    async (sym: string, period: "daily" | "weekly" | "monthly" = klinePeriod) => {
+    async (sym: string, period: ChartPeriod = klinePeriod, adj: AdjustMode = adjustMode) => {
+      const apiPeriod = period === "minute" ? "daily" : period;
       setKlineLoading(true);
       try {
         const res = await apiFetch<KLineResponse>(
-          `/api/market/kline/${encodeURIComponent(sym)}?period=${period}&count=120`
+          `/api/market/kline/${encodeURIComponent(sym)}?period=${apiPeriod}&adjust=${adj}&count=120`
         );
         setKlineData(res);
       } finally {
         setKlineLoading(false);
       }
     },
-    [klinePeriod]
+    [klinePeriod, adjustMode]
   );
+
+  const loadMinuteAndBook = useCallback(async (sym: string, silent = false) => {
+    if (!silent) setMinuteLoading(true);
+    try {
+      const [minRes, bookRes] = await Promise.all([
+        apiFetch<MinuteResponse>(`/api/market/minute/${encodeURIComponent(sym)}`),
+        apiFetch<OrderBookResponse>(`/api/market/orderbook/${encodeURIComponent(sym)}`),
+      ]);
+      setMinuteData(minRes);
+      setOrderBook(bookRes);
+    } finally {
+      if (!silent) setMinuteLoading(false);
+    }
+  }, []);
 
   const loadNotes = useCallback(async (sym: string) => {
     const res = await apiFetch<{ items: ReviewNote[] }>(
@@ -157,12 +248,28 @@ export default function HomePage() {
     setNotes(res.items || []);
   }, []);
 
+  const loadLatestBaseline = useCallback(
+    async (sym: string, profile?: StrategyProfileKey) => {
+      const prof = profile || activeStrategy;
+      try {
+        const res = await apiFetch<AnalysisResult>(
+          `/api/ai/signals/latest?symbol=${encodeURIComponent(sym)}&strategy_profile=${encodeURIComponent(prof)}`
+        );
+        setAnalysis(res);
+      } catch {
+        // ignore transient error
+      }
+    },
+    [activeStrategy]
+  );
+
   const runAnalysis = useCallback(
     async (
       sym: string,
       overrideProfile?: StrategyProfileKey,
       overrideWeights?: DimensionWeights,
-      persist = true
+      persist = true,
+      allowLlm = true
     ) => {
       setAnalyzing(true);
       try {
@@ -174,6 +281,7 @@ export default function HomePage() {
             strategy_profile: prof,
             custom_weights: prof === "custom" ? overrideWeights || customWeights : undefined,
             persist_signal: persist,
+            allow_llm: allowLlm,
           }),
         });
         setAnalysis(res);
@@ -183,6 +291,27 @@ export default function HomePage() {
     },
     [activeStrategy, customWeights]
   );
+
+  const loadMarketDepth = useCallback(async (force = false) => {
+    setDepthLoading(true);
+    try {
+      const res = await apiFetch<MarketDepthResponse>(
+        `/api/market/depth?force_refresh=${force}`
+      );
+      setDepthData(res);
+    } finally {
+      setDepthLoading(false);
+    }
+  }, []);
+
+  const loadAlertCount = useCallback(async () => {
+    try {
+      const res = await apiFetch<{ rules: PriceAlertRule[] }>("/api/alerts");
+      setActiveAlertCount((res.rules || []).filter((r) => r.enabled).length);
+    } catch {
+      // ignore
+    }
+  }, []);
 
   const loadAuctionRadar = useCallback(async (force = false) => {
     setAuctionLoading(true);
@@ -204,30 +333,48 @@ export default function HomePage() {
       loadWatchlist(),
       loadNews(1, false),
       loadStrategiesAndSettings(),
+      loadAlertCount(),
     ]).catch((err) => showToast(err instanceof Error ? err.message : "初始化数据加载失败"));
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [authChecked, authenticated]);
 
-  // 3. Load K-line, notes, and initial analysis when selectedSymbol or period changes
+  // 3. Load K-line, minute/orderbook, notes, and zero-LLM-cost baseline on symbol/period/adjust change
   useEffect(() => {
     if (!authChecked || !authenticated) return;
-    loadKline(selectedSymbol, klinePeriod).catch(() => {});
-    loadNotes(selectedSymbol).catch(() => {});
-  }, [authChecked, authenticated, selectedSymbol, klinePeriod, loadKline, loadNotes]);
+    loadKline(selectedSymbol, klinePeriod, adjustMode).catch(() => {});
+  }, [authChecked, authenticated, selectedSymbol, klinePeriod, adjustMode, loadKline]);
 
   useEffect(() => {
     if (!authChecked || !authenticated) return;
-    runAnalysis(selectedSymbol, activeStrategy, customWeights, false).catch(() => {});
+    loadMinuteAndBook(selectedSymbol, false).catch(() => {});
+    loadNotes(selectedSymbol).catch(() => {});
+    loadLatestBaseline(selectedSymbol, activeStrategy).catch(() => {});
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [authChecked, authenticated, selectedSymbol]);
 
-  // 4. Load auction radar when user switches to Auction tab
+  // 3b. Intraday 8-second auto-refresh for minute chart, 5-level order book & watchlist quotes
+  useEffect(() => {
+    if (!authChecked || !authenticated || !autoRefresh || activeTab !== "workbench") return;
+    const timer = setInterval(() => {
+      if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
+      loadMinuteAndBook(selectedSymbol, true).catch(() => {});
+      const syms = (watchlist?.items || []).map((x) => x.symbol);
+      if (syms.length) {
+        loadBatchQuotes(syms, false).catch(() => {});
+      }
+    }, 8000);
+    return () => clearInterval(timer);
+  }, [authChecked, authenticated, autoRefresh, activeTab, selectedSymbol, watchlist, loadMinuteAndBook, loadBatchQuotes]);
+
+  // 4. Load auction radar or market depth when user switches tabs
   useEffect(() => {
     if (!authChecked || !authenticated) return;
     if (activeTab === "auction" && !auctionData) {
       loadAuctionRadar(false).catch(() => {});
+    } else if (activeTab === "depth" && !depthData) {
+      loadMarketDepth(false).catch(() => {});
     }
-  }, [authChecked, authenticated, activeTab, auctionData, loadAuctionRadar]);
+  }, [authChecked, authenticated, activeTab, auctionData, depthData, loadAuctionRadar, loadMarketDepth]);
 
   // 5. Real-time WebSocket stream
   const { connected: wsConnected } = useLiveWebSocket(authChecked && authenticated, (msg) => {
@@ -244,6 +391,25 @@ export default function HomePage() {
       );
     } else if (msg.type === "auction_tick" && activeTab === "auction") {
       loadAuctionRadar(false).catch(() => {});
+    } else if (msg.type === "price_alert" && msg.data && typeof msg.data === "object") {
+      const ev = msg.data as AlertEventItem;
+      showToast(`🔔 告警触发：${ev.message || `${ev.name}(${ev.symbol})`}`);
+      if (alertSoundEnabled) {
+        playAlertChime();
+      }
+      if (
+        typeof window !== "undefined" &&
+        "Notification" in window &&
+        Notification.permission === "granted"
+      ) {
+        try {
+          new Notification(`DINGPAN 盘中告警 · ${ev.name || ev.symbol}`, {
+            body: ev.message,
+          });
+        } catch {
+          // ignore notification error
+        }
+      }
     }
   });
 
@@ -255,8 +421,8 @@ export default function HomePage() {
         method: "PUT",
         body: JSON.stringify({ active_strategy_profile: nextProfile }),
       });
-      await runAnalysis(selectedSymbol, nextProfile, customWeights, true);
-      showToast(`已切换策略视角并记录信号流水`);
+      await runAnalysis(selectedSymbol, nextProfile, customWeights, false, false);
+      showToast(`已切换策略视角（点击“立即推演”可发起大模型深度研判）`);
     } catch (err) {
       showToast(err instanceof Error ? err.message : "切换策略失败");
     }
@@ -339,10 +505,14 @@ export default function HomePage() {
   async function handleRefreshAll() {
     setRefreshing(true);
     try {
+      const syms = (watchlist?.items || []).map((x) => x.symbol);
       await Promise.all([
         loadOverview(true),
         loadNews(newsMinImpact, newsWatchlistOnly, true),
-        loadKline(selectedSymbol, klinePeriod),
+        loadKline(selectedSymbol, klinePeriod, adjustMode),
+        loadMinuteAndBook(selectedSymbol, true),
+        syms.length ? loadBatchQuotes(syms, true) : Promise.resolve(),
+        activeTab === "depth" ? loadMarketDepth(true) : Promise.resolve(),
         activeTab === "auction" ? loadAuctionRadar(true) : Promise.resolve(),
       ]);
       showToast("市场数据已刷新");
@@ -363,6 +533,11 @@ export default function HomePage() {
     return <AuthGate onAuthenticated={() => setAuthenticated(true)} />;
   }
 
+  const currentSymbolPrice =
+    orderBook?.book?.price ??
+    quotesMap[selectedSymbol]?.price ??
+    klineData?.bars?.[klineData.bars.length - 1]?.close;
+
   return (
     <div className="min-h-screen flex flex-col bg-terminal-bg text-terminal-text">
       <TopStatusBar
@@ -382,6 +557,8 @@ export default function HomePage() {
           setActiveTab("workbench");
         }}
         onOpenWatchlistSync={() => setSyncModalOpen(true)}
+        onOpenAlerts={() => setAlertsModalOpen(true)}
+        activeAlertCount={activeAlertCount}
         onOpenSettings={() => setSettingsModalOpen(true)}
         onRefreshAll={handleRefreshAll}
         refreshing={refreshing}
@@ -404,6 +581,7 @@ export default function HomePage() {
             selectedSymbol={selectedSymbol}
             onSelectSymbol={setSelectedSymbol}
             watchlist={watchlist}
+            quotesMap={quotesMap}
             news={news}
             newsMinImpact={newsMinImpact}
             newsWatchlistOnly={newsWatchlistOnly}
@@ -413,9 +591,16 @@ export default function HomePage() {
               loadNews(minImp, wlOnly, false).catch(() => {});
             }}
             klineData={klineData}
+            minuteData={minuteData}
+            orderBook={orderBook}
             klineLoading={klineLoading}
+            minuteLoading={minuteLoading}
             klinePeriod={klinePeriod}
+            adjustMode={adjustMode}
+            autoRefresh={autoRefresh}
             onKlinePeriodChange={setKlinePeriod}
+            onAdjustModeChange={setAdjustMode}
+            onToggleAutoRefresh={() => setAutoRefresh((v) => !v)}
             analysis={analysis}
             analyzing={analyzing}
             activeStrategy={activeStrategy}
@@ -428,9 +613,23 @@ export default function HomePage() {
             onQuickAddWatchlist={handleQuickAddWatchlist}
             onToggleCore={handleToggleCore}
             onDeleteWatchlist={handleDeleteWatchlist}
-            onRunAnalysis={(prof, weights) => runAnalysis(selectedSymbol, prof, weights, true)}
+            onRunAnalysis={(prof, weights) => runAnalysis(selectedSymbol, prof, weights, true, true)}
             onSaveCustomWeights={handleSaveCustomWeights}
             onCreateNote={handleCreateNote}
+            onOpenAlertForSymbol={() => setAlertsModalOpen(true)}
+          />
+        )}
+
+        {activeTab === "depth" && (
+          <MarketDepthView
+            data={depthData}
+            loading={depthLoading}
+            colorScheme={colorScheme}
+            onRefresh={() => loadMarketDepth(true)}
+            onSelectStock={(sym) => {
+              setSelectedSymbol(sym);
+              setActiveTab("workbench");
+            }}
           />
         )}
 
@@ -467,6 +666,16 @@ export default function HomePage() {
           loadWatchlist().catch(() => {});
           showToast("自选股同步已完成");
         }}
+      />
+      <AlertsModal
+        open={alertsModalOpen}
+        onClose={() => setAlertsModalOpen(false)}
+        defaultSymbol={selectedSymbol}
+        defaultPrice={currentSymbolPrice}
+        soundEnabled={alertSoundEnabled}
+        onToggleSound={() => setAlertSoundEnabled((v) => !v)}
+        onRulesChanged={setActiveAlertCount}
+        onNotifyToast={showToast}
       />
       <SettingsModal
         open={settingsModalOpen}

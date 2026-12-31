@@ -1,7 +1,16 @@
 "use client";
 
 import { useEffect, useRef, useState } from "react";
-import { CheckCircle2, Download, Settings, Upload, X } from "lucide-react";
+import {
+  Activity,
+  AlertTriangle,
+  CheckCircle2,
+  Download,
+  RefreshCw,
+  Settings,
+  Upload,
+  X,
+} from "lucide-react";
 import { apiFetch, downloadBlob } from "@/lib/api";
 import type { ColorSchemeMode } from "@/lib/types";
 
@@ -14,7 +23,12 @@ interface SettingsModalProps {
 }
 
 interface HealthInfo {
-  database: { connected: boolean; dialect: string };
+  database: {
+    connected: boolean;
+    dialect: string;
+    is_ephemeral_db?: boolean;
+    persistence_warning?: boolean;
+  };
   data_source: {
     status: string;
     provider: string;
@@ -22,13 +36,43 @@ interface HealthInfo {
     mode: string;
     tdx_mode?: string;
     tdx_configured?: boolean;
+    tdx_direct_enabled?: boolean;
     tushare_configured: boolean;
     data_proxy_configured: boolean;
   };
   time: { timezone: string; shanghai_display: string; trading_phase_label: string };
-  scheduler: { enabled: boolean; running: boolean; job_count: number };
-  ai: { llm_configured: boolean; mode: string; fast_model: string; reasoning_model: string; llm_proxy_configured: boolean };
+  scheduler: {
+    enabled: boolean;
+    running: boolean;
+    job_count: number;
+    cron_secret_configured?: boolean;
+  };
+  ai: {
+    llm_configured: boolean;
+    mode: string;
+    fast_model: string;
+    reasoning_model: string;
+    llm_proxy_configured: boolean;
+  };
+  alerts?: {
+    webhooks_configured?: Record<string, boolean>;
+  };
   auth: { password_gate_enabled: boolean };
+}
+
+interface DiagnosticCheckItem {
+  key: string;
+  label: string;
+  status: "ok" | "warn" | "error" | "disabled";
+  latency_ms: number | null;
+  detail: string;
+}
+
+interface DiagnosticsResponse {
+  checked_at: string;
+  data_mode: string;
+  persistence_warning: boolean;
+  checks: DiagnosticCheckItem[];
 }
 
 export function SettingsModal({
@@ -40,6 +84,8 @@ export function SettingsModal({
 }: SettingsModalProps) {
   const dialogRef = useRef<HTMLDialogElement | null>(null);
   const [health, setHealth] = useState<HealthInfo | null>(null);
+  const [diagnostics, setDiagnostics] = useState<DiagnosticsResponse | null>(null);
+  const [runningDiag, setRunningDiag] = useState(false);
   const [feedback, setFeedback] = useState("");
   const [error, setError] = useState("");
 
@@ -61,6 +107,21 @@ export function SettingsModal({
     dlg.addEventListener("close", handleClose);
     return () => dlg.removeEventListener("close", handleClose);
   }, [onClose]);
+
+  async function handleRunDiagnostics() {
+    setRunningDiag(true);
+    setError("");
+    try {
+      const res = await apiFetch<DiagnosticsResponse>("/api/settings/diagnostics", {
+        method: "POST",
+      });
+      setDiagnostics(res);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "系统体检失败");
+    } finally {
+      setRunningDiag(false);
+    }
+  }
 
   async function handleImportJson(file: File) {
     setError("");
@@ -85,20 +146,24 @@ export function SettingsModal({
     }
   }
 
+  const showPersistenceWarning =
+    Boolean(health?.database?.persistence_warning) ||
+    Boolean(diagnostics?.persistence_warning);
+
   return (
     <dialog
       ref={dialogRef}
       id="settings-dialog"
       aria-labelledby="settings-dialog-title"
       {...({ closedby: "any" } as Record<string, string>)}
-      className="w-[min(94vw,680px)] rounded-lg"
+      className="w-[min(94vw,740px)] rounded-lg"
     >
       <div className="panel shadow-2xl overflow-hidden">
         <div className="panel-header px-4 py-3 flex items-center justify-between">
           <div className="flex items-center gap-2">
             <Settings className="w-4 h-4 text-sky-400" />
             <h1 id="settings-dialog-title" className="text-sm font-bold text-slate-100">
-              系统状态与配置导出 / 导入
+              系统体检、运行状态与配置导出 / 导入
             </h1>
           </div>
           <button
@@ -111,7 +176,22 @@ export function SettingsModal({
           </button>
         </div>
 
-        <div className="p-4 space-y-4 max-h-[80vh] overflow-y-auto text-xs">
+        <div className="p-4 space-y-4 max-h-[82vh] overflow-y-auto text-xs">
+          {showPersistenceWarning && (
+            <div
+              role="alert"
+              className="text-amber-200 bg-amber-500/15 border border-amber-500/40 rounded px-3 py-2.5 flex items-start gap-2"
+            >
+              <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
+              <div>
+                <div className="font-semibold">云端数据持久化提示（临时 SQLite）</div>
+                <div className="text-[11px] text-amber-200/80 mt-0.5">
+                  当前生产环境正在使用容器本地 SQLite，容器重启或缩容后自选股与复盘归档将重置。建议配置外部 PostgreSQL（如 Neon / Supabase 的 DATABASE_URL），并先点击下方导出 JSON 备份。
+                </div>
+              </div>
+            </div>
+          )}
+
           {error && (
             <div role="alert" className="text-rose-300 bg-rose-500/10 border border-rose-500/30 rounded px-3 py-2">
               {error}
@@ -154,6 +234,72 @@ export function SettingsModal({
             </div>
           </div>
 
+          {/* One-Click Data Source & System Diagnostics */}
+          <div className="bg-terminal-bg border border-terminal-border rounded-md p-3.5 space-y-2.5">
+            <div className="flex items-center justify-between gap-2">
+              <div>
+                <div className="font-semibold text-slate-200 flex items-center gap-1.5">
+                  <Activity className="w-3.5 h-3.5 text-sky-400" />
+                  数据源与系统一键体检
+                </div>
+                <p className="text-[11px] text-terminal-muted mt-0.5">
+                  实时探测数据库持久化、腾讯极速行情、内置通达信 TCP 7709 节点延迟、AI 双模型与告警通道状态。
+                </p>
+              </div>
+              <button
+                id="run-diagnostics-btn"
+                type="button"
+                onClick={handleRunDiagnostics}
+                disabled={runningDiag}
+                className="px-3 py-1.5 rounded bg-sky-600 hover:bg-sky-500 text-white font-medium inline-flex items-center gap-1.5 shrink-0 disabled:opacity-50"
+              >
+                <RefreshCw className={`w-3.5 h-3.5 ${runningDiag ? "animate-spin" : ""}`} />
+                {runningDiag ? "体检中..." : "开始体检"}
+              </button>
+            </div>
+
+            {diagnostics && (
+              <div id="diagnostics-results" className="divide-y divide-[#18212d] rounded border border-terminal-border bg-terminal-surface">
+                {diagnostics.checks.map((item) => {
+                  const pill =
+                    item.status === "ok"
+                      ? "bg-emerald-500/15 text-emerald-300 border-emerald-500/30"
+                      : item.status === "warn"
+                      ? "bg-amber-500/15 text-amber-300 border-amber-500/30"
+                      : item.status === "error"
+                      ? "bg-rose-500/15 text-rose-300 border-rose-500/30"
+                      : "bg-slate-800 text-slate-400 border-slate-700";
+                  const statusLabel =
+                    item.status === "ok"
+                      ? "正常"
+                      : item.status === "warn"
+                      ? "提示"
+                      : item.status === "error"
+                      ? "异常"
+                      : "未启用";
+                  return (
+                    <div key={item.key} className="px-3 py-2 flex flex-wrap items-center justify-between gap-2 text-[11px]">
+                      <div className="min-w-0 flex-1">
+                        <div className="flex items-center gap-2">
+                          <span className="font-semibold text-slate-200">{item.label}</span>
+                          <span className={`px-1.5 py-0 rounded border text-[10px] ${pill}`}>
+                            {statusLabel}
+                          </span>
+                          {item.latency_ms !== null && (
+                            <span className="font-mono text-[10px] text-terminal-muted">
+                              {item.latency_ms} ms
+                            </span>
+                          )}
+                        </div>
+                        <div className="text-slate-400 mt-0.5">{item.detail}</div>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+
           {/* JSON Export / Import */}
           <div className="bg-terminal-bg border border-terminal-border rounded-md p-3.5 space-y-2.5">
             <div>
@@ -191,7 +337,7 @@ export function SettingsModal({
           {/* Runtime Diagnostics */}
           {health && (
             <div className="bg-terminal-bg border border-terminal-border rounded-md p-3.5 space-y-2">
-              <div className="font-semibold text-slate-200">后端运行诊断 (/api/health)</div>
+              <div className="font-semibold text-slate-200">后端运行概况 (/api/health)</div>
               <div className="grid grid-cols-2 gap-2 text-[11px] font-mono">
                 <div>时区时间：{health.time.shanghai_display}</div>
                 <div>交易时段：{health.time.trading_phase_label}</div>
@@ -200,12 +346,14 @@ export function SettingsModal({
                 <div>
                   通达信 (TDX)：
                   {health.data_source.tdx_mode === "gateway"
-                    ? "HTTP 桥接网关已接入"
+                    ? "HTTP 桥接网关"
                     : health.data_source.tdx_mode === "local_dir"
-                    ? "本地 vipdoc 目录直读"
+                    ? "本地 vipdoc 目录"
                     : health.data_source.tdx_mode === "gateway+local_dir"
                     ? "网关 + 本地目录"
-                    : "未接入 (可配 TDX_GATEWAY_URL / TDX_DATA_DIR)"}
+                    : health.data_source.tdx_direct_enabled
+                    ? "内置 TCP 7709 协议已启用"
+                    : "未启用"}
                 </div>
                 <div>调度器：{health.scheduler.enabled ? `开启 (${health.scheduler.job_count} 任务)` : "关闭 (从节点模式)"}</div>
                 <div>访问门禁：{health.auth.password_gate_enabled ? "已启用密码校验" : "开放模式"}</div>
@@ -213,6 +361,7 @@ export function SettingsModal({
                 <div>推理模型：{health.ai.reasoning_model} ({health.ai.llm_configured ? "LLM" : "规则降级"})</div>
                 <div>行情代理：{health.data_source.data_proxy_configured ? "DATA_PROXY 已配置" : "直连"}</div>
                 <div>大模型代理：{health.ai.llm_proxy_configured ? "LLM_PROXY 已配置" : "直连"}</div>
+                <div>云端 Cron 鉴权：{health.scheduler.cron_secret_configured ? "CRON_SECRET 已配置" : "未配置"}</div>
               </div>
             </div>
           )}

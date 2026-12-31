@@ -1,44 +1,108 @@
 "use client";
 
-import { useEffect, useRef, useState } from "react";
-import { AlertTriangle, Star, TrendingDown, TrendingUp } from "lucide-react";
+import { useEffect, useMemo, useRef, useState } from "react";
+import type { EChartsOption } from "echarts";
+import { AlertTriangle, BellPlus, PanelRightClose, PanelRightOpen, Radio, Star, TrendingDown, TrendingUp } from "lucide-react";
+import { IntradayChart } from "@/components/IntradayChart";
+import { OrderBookPanel } from "@/components/OrderBookPanel";
+import { EChartBox } from "@/components/charts/EChartBox";
 import { changeTextClass, formatAmountCN, formatPct, getMarketPalette } from "@/lib/colors";
-import type { ColorSchemeMode, KLineResponse } from "@/lib/types";
+import type {
+  AdjustMode,
+  ChartPeriod,
+  ColorSchemeMode,
+  KLineResponse,
+  MinuteResponse,
+  OrderBookResponse,
+  SubIndicator,
+} from "@/lib/types";
 
 interface KLineChartProps {
   data: KLineResponse | null;
+  minuteData: MinuteResponse | null;
+  orderBook: OrderBookResponse | null;
   loading: boolean;
-  period: "daily" | "weekly" | "monthly";
-  onPeriodChange: (p: "daily" | "weekly" | "monthly") => void;
+  minuteLoading: boolean;
+  period: ChartPeriod;
+  adjust: AdjustMode;
+  autoRefresh: boolean;
+  onPeriodChange: (p: ChartPeriod) => void;
+  onAdjustChange: (a: AdjustMode) => void;
+  onToggleAutoRefresh: () => void;
   colorScheme: ColorSchemeMode;
   inWatchlist: boolean;
   isAuctionCore: boolean;
   onQuickAddWatchlist: () => void;
   onToggleAuctionCore: () => void;
+  onOpenAlertForSymbol?: () => void;
+}
+
+const PERIOD_OPTIONS: ReadonlyArray<[ChartPeriod, string]> = [
+  ["minute", "分时"],
+  ["5m", "5分"],
+  ["15m", "15分"],
+  ["30m", "30分"],
+  ["60m", "60分"],
+  ["daily", "日线"],
+  ["weekly", "周线"],
+  ["monthly", "月线"],
+];
+
+const ADJUST_OPTIONS: ReadonlyArray<[AdjustMode, string]> = [
+  ["qfq", "前复权"],
+  ["hfq", "后复权"],
+  ["none", "不复权"],
+];
+
+function parseChartTime(raw: string, isIntraday: boolean): import("lightweight-charts").Time {
+  if (!isIntraday) {
+    return raw.slice(0, 10) as import("lightweight-charts").Time;
+  }
+  // Format "YYYY-MM-DD HH:MM" -> display as CST wall-clock UTC seconds for lightweight-charts axis
+  const clean = raw.replace("T", " ").trim();
+  const [dPart, tPart = "09:30"] = clean.split(" ");
+  const [y, m, d] = dPart.split("-").map(Number);
+  const [hh, mm] = tPart.split(":").map(Number);
+  const utcSec = Math.floor(Date.UTC(y || 2026, (m || 1) - 1, d || 1, hh || 9, mm || 30, 0) / 1000);
+  return utcSec as import("lightweight-charts").UTCTimestamp;
 }
 
 export function KLineChart({
   data,
+  minuteData,
+  orderBook,
   loading,
+  minuteLoading,
   period,
+  adjust,
+  autoRefresh,
   onPeriodChange,
+  onAdjustChange,
+  onToggleAutoRefresh,
   colorScheme,
   inWatchlist,
   isAuctionCore,
   onQuickAddWatchlist,
   onToggleAuctionCore,
+  onOpenAlertForSymbol,
 }: KLineChartProps) {
   const chartContainerRef = useRef<HTMLDivElement | null>(null);
   const [showMA, setShowMA] = useState(true);
-  const [showBOLL, setShowBOLL] = useState(true);
+  const [showBOLL, setShowBOLL] = useState(false);
   const [showLevels, setShowLevels] = useState(true);
   const [showMarkers, setShowMarkers] = useState(true);
+  const [subIndicator, setSubIndicator] = useState<SubIndicator>("macd");
+  const [showOrderBook, setShowOrderBook] = useState(true);
 
   const palette = getMarketPalette(colorScheme);
-  const prec = data?.stock.price_precision ?? (data?.stock.asset_type === "etf" ? 3 : 2);
+  const stockInfo = minuteData?.stock || data?.stock || orderBook?.stock;
+  const prec = stockInfo?.price_precision ?? (stockInfo?.asset_type === "etf" ? 3 : 2);
   const minMove = prec === 3 ? 0.001 : 0.01;
+  const isMinuteMode = period === "minute";
+  const isIntradayKline = period === "5m" || period === "15m" || period === "30m" || period === "60m";
 
   useEffect(() => {
+    if (isMinuteMode) return;
     if (!data || !data.bars.length || !chartContainerRef.current) return;
     let disposed = false;
     let ro: ResizeObserver | null = null;
@@ -52,8 +116,8 @@ export function KLineChart({
       el.innerHTML = "";
 
       const chart = lc.createChart(el, {
-        width: el.clientWidth || 680,
-        height: 410,
+        width: el.clientWidth || 620,
+        height: 360,
         layout: {
           background: { type: lc.ColorType.Solid, color: "#0b1017" },
           textColor: "#94a3b8",
@@ -74,7 +138,8 @@ export function KLineChart({
         },
         timeScale: {
           borderColor: "#1f2a38",
-          timeVisible: false,
+          timeVisible: isIntradayKline,
+          secondsVisible: false,
         },
       });
 
@@ -87,14 +152,25 @@ export function KLineChart({
         priceFormat: { type: "price", precision: prec, minMove },
       });
 
-      const candleData = data!.bars.map((b) => ({
-        time: b.trade_date as import("lightweight-charts").Time,
-        open: b.open,
-        high: b.high,
-        low: b.low,
-        close: b.close,
-      }));
-      candleSeries.setData(candleData);
+      // Deduplicate timestamps strictly ascending for lightweight-charts safety
+      const seenTimes = new Set<string | number>();
+      const validBars = data!.bars.filter((b) => {
+        const t = parseChartTime(b.trade_date, isIntradayKline);
+        const key = String(t);
+        if (seenTimes.has(key)) return false;
+        seenTimes.add(key);
+        return true;
+      });
+
+      candleSeries.setData(
+        validBars.map((b) => ({
+          time: parseChartTime(b.trade_date, isIntradayKline),
+          open: b.open,
+          high: b.high,
+          low: b.low,
+          close: b.close,
+        }))
+      );
 
       // Volume histogram
       const volSeries = chart.addHistogramSeries({
@@ -105,13 +181,10 @@ export function KLineChart({
         scaleMargins: { top: 0.8, bottom: 0.0 },
       });
       volSeries.setData(
-        data!.bars.map((b) => ({
-          time: b.trade_date as import("lightweight-charts").Time,
+        validBars.map((b) => ({
+          time: parseChartTime(b.trade_date, isIntradayKline),
           value: b.volume,
-          color:
-            b.close >= b.open
-              ? `${palette.upHex}66`
-              : `${palette.downHex}66`,
+          color: b.close >= b.open ? `${palette.upHex}66` : `${palette.downHex}66`,
         }))
       );
 
@@ -133,10 +206,10 @@ export function KLineChart({
             priceFormat: { type: "price", precision: prec, minMove },
           });
           line.setData(
-            data!.bars
+            validBars
               .filter((b) => b[def.key] !== null)
               .map((b) => ({
-                time: b.trade_date as import("lightweight-charts").Time,
+                time: parseChartTime(b.trade_date, isIntradayKline),
                 value: b[def.key] as number,
               }))
           );
@@ -160,10 +233,10 @@ export function KLineChart({
             priceFormat: { type: "price", precision: prec, minMove },
           });
           line.setData(
-            data!.bars
+            validBars
               .filter((b) => b[def.key] !== null)
               .map((b) => ({
-                time: b.trade_date as import("lightweight-charts").Time,
+                time: parseChartTime(b.trade_date, isIntradayKline),
                 value: b[def.key] as number,
               }))
           );
@@ -207,10 +280,10 @@ export function KLineChart({
         }
       }
 
-      // News event markers aligned to nearest available bar date
-      if (showMarkers && data!.event_markers?.length) {
-        const barDates = new Set(data!.bars.map((b) => b.trade_date));
-        const fallbackDate = data!.bars[data!.bars.length - 1]?.trade_date;
+      // News event markers (daily/weekly/monthly only)
+      if (!isIntradayKline && showMarkers && data!.event_markers?.length) {
+        const barDates = new Set(validBars.map((b) => b.trade_date.slice(0, 10)));
+        const fallbackDate = validBars[validBars.length - 1]?.trade_date.slice(0, 10);
         const markers: import("lightweight-charts").SeriesMarker<import("lightweight-charts").Time>[] = [];
         const usedDates = new Set<string>();
         for (const ev of data!.event_markers) {
@@ -252,10 +325,119 @@ export function KLineChart({
       ro?.disconnect();
       chartCleanup?.();
     };
-  }, [data, showMA, showBOLL, showLevels, showMarkers, palette.upHex, palette.downHex, prec, minMove]);
+  }, [data, isMinuteMode, isIntradayKline, showMA, showBOLL, showLevels, showMarkers, palette.upHex, palette.downHex, prec, minMove]);
+
+  // Sub-chart ECharts option for MACD / KDJ / RSI
+  const subOption: EChartsOption = useMemo(() => {
+    const bars = data?.bars || [];
+    if (!bars.length || subIndicator === "none") {
+      return { backgroundColor: "transparent" };
+    }
+    const dates = bars.map((b) => (isIntradayKline ? b.trade_date.slice(5) : b.trade_date.slice(5)));
+
+    const base: EChartsOption = {
+      backgroundColor: "#0b1017",
+      animation: false,
+      grid: { left: 46, right: 44, top: 18, bottom: 20 },
+      tooltip: {
+        trigger: "axis",
+        backgroundColor: "#111822",
+        borderColor: "#243244",
+        textStyle: { color: "#e6edf5", fontSize: 10, fontFamily: "JetBrains Mono, monospace" },
+      },
+      xAxis: {
+        type: "category",
+        data: dates,
+        axisLine: { lineStyle: { color: "#1f2a38" } },
+        axisLabel: { color: "#64748b", fontSize: 9 },
+      },
+      yAxis: {
+        type: "value",
+        scale: true,
+        splitNumber: 2,
+        splitLine: { lineStyle: { color: "rgba(31,42,56,0.45)" } },
+        axisLabel: { color: "#64748b", fontSize: 9, fontFamily: "JetBrains Mono, monospace" },
+      },
+    };
+
+    if (subIndicator === "macd") {
+      return {
+        ...base,
+        series: [
+          {
+            name: "MACD柱",
+            type: "bar",
+            barMaxWidth: 5,
+            data: bars.map((b) => ({
+              value: b.macd_hist ?? 0,
+              itemStyle: { color: (b.macd_hist ?? 0) >= 0 ? palette.upHex : palette.downHex },
+            })),
+          },
+          {
+            name: "DIF",
+            type: "line",
+            showSymbol: false,
+            lineStyle: { color: "#f8fafc", width: 1.2 },
+            data: bars.map((b) => b.macd_dif),
+          },
+          {
+            name: "DEA",
+            type: "line",
+            showSymbol: false,
+            lineStyle: { color: "#fbbf24", width: 1.2 },
+            data: bars.map((b) => b.macd_dea),
+          },
+        ],
+      };
+    }
+
+    if (subIndicator === "kdj") {
+      return {
+        ...base,
+        series: [
+          { name: "K", type: "line", showSymbol: false, lineStyle: { color: "#f8fafc", width: 1.2 }, data: bars.map((b) => b.kdj_k) },
+          { name: "D", type: "line", showSymbol: false, lineStyle: { color: "#fbbf24", width: 1.2 }, data: bars.map((b) => b.kdj_d) },
+          { name: "J", type: "line", showSymbol: false, lineStyle: { color: "#c084fc", width: 1.2 }, data: bars.map((b) => b.kdj_j) },
+        ],
+      };
+    }
+
+    return {
+      ...base,
+      yAxis: {
+        ...base.yAxis,
+        min: 0,
+        max: 100,
+      },
+      series: [
+        {
+          name: "RSI(14)",
+          type: "line",
+          showSymbol: false,
+          lineStyle: { color: "#38bdf8", width: 1.5 },
+          data: bars.map((b) => b.rsi14),
+          markLine: {
+            symbol: "none",
+            silent: true,
+            lineStyle: { color: "#475569", type: "dashed", width: 1 },
+            label: { color: "#64748b", fontSize: 9 },
+            data: [{ yAxis: 70 }, { yAxis: 30 }],
+          },
+        },
+      ],
+    };
+  }, [data, subIndicator, isIntradayKline, palette.upHex, palette.downHex]);
 
   const latest = data?.latest;
+  const liveQuote = orderBook?.book || minuteData?.quote;
+  const displayPrice = liveQuote?.price && liveQuote.price > 0 ? liveQuote.price : latest?.close;
+  const displayPct = liveQuote ? liveQuote.pct_chg : latest?.pct_chg;
+  const displayAmount = liveQuote?.amount && liveQuote.amount > 0 ? liveQuote.amount : latest?.amount;
+  const displayTurnover = liveQuote?.turnover_rate && liveQuote.turnover_rate > 0 ? liveQuote.turnover_rate : latest?.turnover_rate;
+  const displayVolRatio = liveQuote?.vol_ratio && liveQuote.vol_ratio > 0 ? liveQuote.vol_ratio : latest?.vol_ratio;
+
   const flow = data?.capital_flow;
+  const activeDataStatus = isMinuteMode ? minuteData?.data_status : data?.data_status;
 
   return (
     <section className="panel flex flex-col overflow-hidden">
@@ -263,38 +445,49 @@ export function KLineChart({
       <div className="panel-header px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2">
         <div className="flex flex-wrap items-baseline gap-2">
           <h2 className="text-base font-bold text-slate-100">
-            {data?.stock.name || "加载中..."}
+            {stockInfo?.name || "加载中..."}
           </h2>
           <span className="font-mono text-xs text-sky-400 font-semibold">
-            {data?.stock.market ? `${data.stock.market}.` : ""}
-            {data?.stock.symbol}
+            {stockInfo?.market ? `${stockInfo.market}.` : ""}
+            {stockInfo?.symbol}
           </span>
-          {data?.stock.asset_type === "etf" && (
+          {stockInfo?.asset_type === "etf" && (
             <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-sky-500/15 border border-sky-500/40 text-sky-300 font-semibold">
-              ETF · {data.stock.limit_pct ?? 10}%
+              ETF · {stockInfo.limit_pct ?? 10}%
             </span>
           )}
-          {data?.stock.industry && (
+          {stockInfo?.industry && (
             <span className="text-[11px] px-1.5 py-0.5 rounded bg-terminal-bg border border-terminal-border text-slate-400">
-              {data.stock.industry}
+              {stockInfo.industry}
             </span>
           )}
-          {latest && (
+          {displayPrice !== undefined && (
             <div className="flex items-baseline gap-2 pl-1 tabular-nums">
-              <span className={`font-mono text-lg font-bold ${changeTextClass(latest.pct_chg, colorScheme)}`}>
-                {latest.close.toFixed(prec)}
+              <span className={`font-mono text-lg font-bold ${changeTextClass(displayPct, colorScheme)}`}>
+                {displayPrice.toFixed(prec)}
               </span>
-              <span className={`font-mono text-xs font-semibold ${changeTextClass(latest.pct_chg, colorScheme)}`}>
-                {formatPct(latest.pct_chg)}
+              <span className={`font-mono text-xs font-semibold ${changeTextClass(displayPct, colorScheme)}`}>
+                {formatPct(displayPct)}
               </span>
               <span className="text-[11px] text-terminal-muted hidden sm:inline">
-                换手 {latest.turnover_rate.toFixed(2)}% · 量比 {(latest.vol_ratio ?? 1).toFixed(2)} · 额 {formatAmountCN(latest.amount)}
+                换手 {(displayTurnover ?? 0).toFixed(2)}% · 量比 {(displayVolRatio ?? 1).toFixed(2)} · 额 {formatAmountCN(displayAmount)}
               </span>
             </div>
           )}
         </div>
 
         <div className="flex items-center gap-1.5">
+          {onOpenAlertForSymbol && (
+            <button
+              type="button"
+              onClick={onOpenAlertForSymbol}
+              className="px-2 py-1 rounded bg-terminal-bg hover:bg-terminal-hover border border-terminal-border text-amber-300 text-xs inline-flex items-center gap-1"
+              title="为当前标的设置盘中价格/涨跌幅告警"
+            >
+              <BellPlus className="w-3.5 h-3.5" />
+              <span className="hidden xl:inline">设告警</span>
+            </button>
+          )}
           {!inWatchlist ? (
             <button
               type="button"
@@ -321,16 +514,10 @@ export function KLineChart({
         </div>
       </div>
 
-      {/* Period & Overlay Toolbar */}
+      {/* Period, Adjust, Auto-Refresh & Overlay Toolbar */}
       <div className="px-3.5 py-1.5 border-b border-[#18212d] flex flex-wrap items-center justify-between gap-2 text-[11px]">
-        <div className="flex items-center gap-1">
-          {(
-            [
-              ["daily", "日线"],
-              ["weekly", "周线"],
-              ["monthly", "月线"],
-            ] as const
-          ).map(([pKey, label]) => (
+        <div className="flex flex-wrap items-center gap-1">
+          {PERIOD_OPTIONS.map(([pKey, label]) => (
             <button
               key={pKey}
               type="button"
@@ -344,54 +531,155 @@ export function KLineChart({
               {label}
             </button>
           ))}
+
+          {!isMinuteMode && (
+            <select
+              aria-label="复权方式"
+              value={adjust}
+              onChange={(e) => onAdjustChange(e.target.value as AdjustMode)}
+              className="ml-1 bg-terminal-bg border border-terminal-border rounded px-1.5 py-0.5 text-[11px] text-slate-200"
+            >
+              {ADJUST_OPTIONS.map(([val, lbl]) => (
+                <option key={val} value={val}>
+                  {lbl}
+                </option>
+              ))}
+            </select>
+          )}
         </div>
 
-        <div className="flex flex-wrap items-center gap-3 text-slate-300">
-          <label className="inline-flex items-center gap-1 cursor-pointer">
-            <input type="checkbox" checked={showMA} onChange={(e) => setShowMA(e.target.checked)} />
-            <span>均线 MA</span>
-          </label>
-          <label className="inline-flex items-center gap-1 cursor-pointer">
-            <input type="checkbox" checked={showBOLL} onChange={(e) => setShowBOLL(e.target.checked)} />
-            <span>布林 BOLL</span>
-          </label>
-          <label className="inline-flex items-center gap-1 cursor-pointer">
-            <input type="checkbox" checked={showLevels} onChange={(e) => setShowLevels(e.target.checked)} />
-            <span>支撑/阻力</span>
-          </label>
-          <label className="inline-flex items-center gap-1 cursor-pointer">
-            <input type="checkbox" checked={showMarkers} onChange={(e) => setShowMarkers(e.target.checked)} />
-            <span>快讯打点</span>
-          </label>
+        <div className="flex flex-wrap items-center gap-2.5 text-slate-300">
+          {!isMinuteMode && (
+            <>
+              <label className="inline-flex items-center gap-1 cursor-pointer">
+                <input type="checkbox" checked={showMA} onChange={(e) => setShowMA(e.target.checked)} />
+                <span>MA</span>
+              </label>
+              <label className="inline-flex items-center gap-1 cursor-pointer">
+                <input type="checkbox" checked={showBOLL} onChange={(e) => setShowBOLL(e.target.checked)} />
+                <span>BOLL</span>
+              </label>
+              <label className="inline-flex items-center gap-1 cursor-pointer">
+                <input type="checkbox" checked={showLevels} onChange={(e) => setShowLevels(e.target.checked)} />
+                <span>支撑阻力</span>
+              </label>
+              {!isIntradayKline && (
+                <label className="inline-flex items-center gap-1 cursor-pointer">
+                  <input type="checkbox" checked={showMarkers} onChange={(e) => setShowMarkers(e.target.checked)} />
+                  <span>快讯打点</span>
+                </label>
+              )}
+            </>
+          )}
+
+          <button
+            type="button"
+            onClick={onToggleAutoRefresh}
+            className={`px-2 py-0.5 rounded border text-[10px] font-mono inline-flex items-center gap-1 ${
+              autoRefresh
+                ? "bg-emerald-500/15 border-emerald-500/40 text-emerald-300"
+                : "bg-terminal-bg border-terminal-border text-slate-400"
+            }`}
+            title="交易时段自动每 8 秒刷新分时、五档盘口与自选实时报价"
+          >
+            <Radio className={`w-3 h-3 ${autoRefresh ? "animate-pulse" : ""}`} />
+            {autoRefresh ? "实时刷新 ON" : "实时刷新 OFF"}
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setShowOrderBook((v) => !v)}
+            className="p-1 rounded bg-terminal-bg border border-terminal-border text-slate-400 hover:text-slate-200"
+            title={showOrderBook ? "折叠五档盘口与逐笔" : "展开五档盘口与逐笔"}
+          >
+            {showOrderBook ? <PanelRightClose className="w-3.5 h-3.5" /> : <PanelRightOpen className="w-3.5 h-3.5" />}
+          </button>
         </div>
       </div>
 
       {/* Prominent Mock Fallback Warning Banner */}
-      {data?.data_status === "Mock" && (
+      {activeDataStatus === "Mock" && (
         <div
           role="alert"
           className="px-3.5 py-2 bg-amber-500/10 border-b border-amber-500/30 text-[11px] text-amber-200 flex items-center gap-2"
         >
           <AlertTriangle className="w-3.5 h-3.5 text-amber-400 shrink-0" />
           <span>
-            当前标的（{data.stock.symbol}）实时行情源暂不可达，已自动降级为模拟数据（Mock），价格非实盘报价；接入通达信（TDX_DATA_DIR / TDX_GATEWAY_URL）或刷新网络后即可恢复实盘行情。
+            当前标的（{stockInfo?.symbol}）{isMinuteMode ? "分时" : "K线"}实时行情源暂不可达，已自动降级为模拟数据（Mock），价格非实盘报价。
           </span>
         </div>
       )}
 
-      {/* Lightweight Charts Canvas */}
-      <div className="relative bg-[#0b1017] min-h-[410px]">
-        {loading && (
-          <div className="absolute inset-0 z-10 flex items-center justify-center bg-[#0b1017]/75 text-xs text-slate-400">
-            正在加载 K 线与技术图形指标...
+      {/* Main Chart + Collapsible Right 5-Level Order Book */}
+      <div className={`grid grid-cols-1 ${showOrderBook ? "xl:grid-cols-12" : ""}`}>
+        <div className={showOrderBook ? "xl:col-span-9 min-w-0" : "w-full"}>
+          {isMinuteMode ? (
+            <IntradayChart data={minuteData} loading={minuteLoading} colorScheme={colorScheme} />
+          ) : (
+            <div>
+              <div className="relative bg-[#0b1017] min-h-[360px]">
+                {loading && (
+                  <div className="absolute inset-0 z-10 flex items-center justify-center bg-[#0b1017]/75 text-xs text-slate-400">
+                    正在加载 {period} K 线与技术图形指标...
+                  </div>
+                )}
+                <div ref={chartContainerRef} className="w-full h-[360px]" />
+              </div>
+
+              {/* Sub-indicator Switcher & Chart (MACD / KDJ / RSI) */}
+              <div className="border-t border-[#18212d] bg-[#0b1017]">
+                <div className="px-3 py-1 flex items-center justify-between text-[10px] border-b border-[#141c26]">
+                  <div className="flex items-center gap-1.5">
+                    <span className="text-terminal-muted">副图指标:</span>
+                    {(
+                      [
+                        ["macd", "MACD"],
+                        ["kdj", "KDJ"],
+                        ["rsi", "RSI(14)"],
+                        ["none", "隐藏"],
+                      ] as const
+                    ).map(([k, lbl]) => (
+                      <button
+                        key={k}
+                        type="button"
+                        onClick={() => setSubIndicator(k)}
+                        className={`px-1.5 py-0.5 rounded font-mono ${
+                          subIndicator === k
+                            ? "bg-sky-500/20 text-sky-300"
+                            : "text-slate-400 hover:text-slate-200"
+                        }`}
+                      >
+                        {lbl}
+                      </button>
+                    ))}
+                  </div>
+                  {latest && subIndicator !== "none" && (
+                    <span className="font-mono text-slate-400 tabular-nums">
+                      {subIndicator === "macd" &&
+                        `DIF ${latest.macd_dif?.toFixed(3) ?? "-"} · DEA ${latest.macd_dea?.toFixed(3) ?? "-"} · HIST ${latest.macd_hist?.toFixed(3) ?? "-"}`}
+                      {subIndicator === "kdj" &&
+                        `K ${latest.kdj_k?.toFixed(1) ?? "-"} · D ${latest.kdj_d?.toFixed(1) ?? "-"} · J ${latest.kdj_j?.toFixed(1) ?? "-"}`}
+                      {subIndicator === "rsi" && `RSI(14) ${latest.rsi14?.toFixed(1) ?? "-"}`}
+                    </span>
+                  )}
+                </div>
+                {subIndicator !== "none" && data && data.bars.length > 0 && (
+                  <EChartBox option={subOption} height={115} />
+                )}
+              </div>
+            </div>
+          )}
+        </div>
+
+        {showOrderBook && (
+          <div className="xl:col-span-3 border-t xl:border-t-0 xl:border-l border-[#18212d]">
+            <OrderBookPanel data={orderBook} colorScheme={colorScheme} />
           </div>
         )}
-        <div ref={chartContainerRef} className="w-full h-[410px]" />
       </div>
 
       {/* Bottom Quantitative Readout Strip: Indicators + Capital Flow + Pattern Signals */}
       <div className="p-3 border-t border-terminal-border space-y-2.5 bg-[#0c1118]">
-        {/* Key Indicator & Capital Flow Metrics */}
         <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-xs tabular-nums">
           <div className="bg-terminal-surface border border-terminal-border rounded px-2.5 py-1.5">
             <div className="text-[10px] text-terminal-muted">MA5 / MA20 / MA60</div>
@@ -406,7 +694,12 @@ export function KLineChart({
             </div>
           </div>
           <div className="bg-terminal-surface border border-terminal-border rounded px-2.5 py-1.5">
-            <div className="text-[10px] text-terminal-muted">当日主力净流入</div>
+            <div className="flex items-center justify-between text-[10px] text-terminal-muted">
+              <span>当日主力净流入</span>
+              {data?.flow_data_status === "Mock" && (
+                <span className="text-amber-400 font-mono">Mock</span>
+              )}
+            </div>
             <div className={`font-mono font-semibold mt-0.5 ${changeTextClass(flow?.main_net_inflow, colorScheme)}`}>
               {formatAmountCN(flow?.main_net_inflow)} ({formatPct(flow?.main_net_ratio, 1)})
             </div>

@@ -16,7 +16,7 @@ from app.collectors.stock_directory import (
     limit_pct_for_symbol,
     price_precision_for_symbol,
 )
-from app.timezone import SHANGHAI_TZ, now_shanghai, recent_trading_days
+from app.timezone import SHANGHAI_TZ, latest_trading_day, now_shanghai, recent_trading_days
 
 
 def _rng(seed_key: str) -> random.Random:
@@ -232,13 +232,77 @@ class MockMarketAdapter(MarketDataAdapter):
             )
         return items
 
-    def fetch_kline(self, symbol: str, period: str = "daily", count: int = 120) -> list[dict[str, Any]]:
+    def fetch_kline(
+        self,
+        symbol: str,
+        period: str = "daily",
+        count: int = 120,
+        adjust: str = "qfq",
+    ) -> list[dict[str, Any]]:
         sym = symbol.strip()
         name = SEED_MAP.get(sym, (sym, infer_market(sym), ""))[0]
         limit_pct = limit_pct_for_symbol(sym, name)
         prec = price_precision_for_symbol(sym)
+        r = _rng(f"kline:{sym}:{period}:{adjust}")
+
+        if period in {"5m", "15m", "30m", "60m"}:
+            step_m = int(period[:-1])
+            bars_per_day = 240 // step_m
+            need_days = max(3, (count // max(1, bars_per_day)) + 2)
+            tdays = recent_trading_days(need_days)
+            price = _base_price_for_symbol(sym) * r.uniform(0.92, 1.04)
+            base_vol = r.uniform(3500, 28000)
+            out_bars: list[dict[str, Any]] = []
+            for td in tdays:
+                slots: list[str] = []
+                cur_m = 9 * 60 + 30 + step_m
+                while cur_m <= 11 * 60 + 30:
+                    slots.append(f"{cur_m // 60:02d}:{cur_m % 60:02d}")
+                    cur_m += step_m
+                cur_m = 13 * 60 + step_m
+                while cur_m <= 15 * 60:
+                    slots.append(f"{cur_m // 60:02d}:{cur_m % 60:02d}")
+                    cur_m += step_m
+                for sl in slots:
+                    pre_close = round(price, prec)
+                    ret = r.gauss(0.0002, 0.0045)
+                    open_p = round(pre_close * (1.0 + r.gauss(0, 0.0012)), prec)
+                    close_p = round(max(0.01, pre_close * (1.0 + ret)), prec)
+                    high_p = round(max(open_p, close_p) * (1.0 + abs(r.gauss(0, 0.0025))), prec)
+                    low_p = round(max(0.01, min(open_p, close_p) * (1.0 - abs(r.gauss(0, 0.0025)))), prec)
+                    vol = round(base_vol * r.uniform(0.5, 2.2), 2)
+                    avg_p = (open_p + high_p + low_p + close_p) / 4.0
+                    out_bars.append(
+                        {
+                            "trade_date": f"{td.isoformat()} {sl}",
+                            "symbol": sym,
+                            "name": name,
+                            "open": open_p,
+                            "high": high_p,
+                            "low": low_p,
+                            "close": close_p,
+                            "pre_close": pre_close,
+                            "pct_chg": round((close_p / pre_close - 1.0) * 100.0, 2) if pre_close > 0 else 0.0,
+                            "volume": vol,
+                            "amount": round(vol * 100.0 * avg_p, 2),
+                            "turnover_rate": round(r.uniform(0.05, 0.8), 2),
+                            "amplitude": round((high_p - low_p) / max(0.01, pre_close) * 100.0, 2),
+                            "adj_factor": 1.0,
+                            "hfq_open": open_p,
+                            "hfq_high": high_p,
+                            "hfq_low": low_p,
+                            "hfq_close": close_p,
+                            "is_limit_up": False,
+                            "is_limit_down": False,
+                            "is_broken_board": False,
+                            "is_one_word_board": False,
+                            "is_suspended": False,
+                        }
+                    )
+                    price = close_p
+            return out_bars[-count:]
+
         trading_days = recent_trading_days(max(count, 60))
-        r = _rng(f"kline:{sym}:{period}")
 
         price = _base_price_for_symbol(sym) * r.uniform(0.76, 0.96)
         adj_factor = 1.0
@@ -472,13 +536,252 @@ class MockMarketAdapter(MarketDataAdapter):
         return results
 
     def fetch_core_bid_ask(self, symbol: str) -> dict[str, Any] | None:
-        r = _rng(f"bidask:{symbol}:{now_shanghai().strftime('%Y%m%d%H')}")
-        base = _base_price_for_symbol(symbol)
+        return self.fetch_order_book(symbol)
+
+    def fetch_order_book(self, symbol: str) -> dict[str, Any]:
+        from app.collectors.stock_directory import price_precision_for_symbol
+
+        sym = symbol.strip()
+        prec = price_precision_for_symbol(sym)
+        step = 0.001 if prec == 3 else 0.01
+        r = _rng(f"book:{sym}:{now_shanghai().strftime('%Y%m%d%H')}")
+        base = round(_base_price_for_symbol(sym), prec)
+        pre_close = round(base / (1.0 + r.uniform(-0.04, 0.05)), prec)
+        open_p = round(pre_close * (1.0 + r.uniform(-0.02, 0.025)), prec)
+        high_p = round(max(base, open_p) * r.uniform(1.002, 1.025), prec)
+        low_p = round(min(base, open_p) * r.uniform(0.975, 0.998), prec)
+        change = round(base - pre_close, prec)
+        pct_chg = round((base / pre_close - 1.0) * 100.0, 2) if pre_close > 0 else 0.0
+
+        bids = [
+            {"level": i + 1, "price": round(max(step, base - i * step), prec), "volume": r.randint(120, 4800)}
+            for i in range(5)
+        ]
+        asks = [
+            {"level": i + 1, "price": round(base + (i + 1) * step, prec), "volume": r.randint(120, 4800)}
+            for i in range(5)
+        ]
+        bid_sum = sum(x["volume"] for x in bids)
+        ask_sum = sum(x["volume"] for x in asks)
+        diff = bid_sum - ask_sum
+        ratio = round(diff / max(1, bid_sum + ask_sum) * 100.0, 2)
+        outer_vol = float(r.randint(25000, 180000))
+        inner_vol = float(r.randint(22000, 175000))
+
+        ticks: list[dict[str, Any]] = []
+        base_min = 14 * 60 + 30
+        for i in range(25):
+            mm_tot = base_min + i
+            hh, mm = mm_tot // 60, mm_tot % 60
+            ss = r.randint(0, 59)
+            t_p = round(base + r.choice([-2, -1, 0, 0, 1, 2]) * step, prec)
+            t_v = r.randint(15, 1600)
+            t_s = r.choice(["B", "B", "S", "S", "M"])
+            ticks.append(
+                {
+                    "time": f"{hh:02d}:{mm:02d}:{ss:02d}",
+                    "price": t_p,
+                    "volume": float(t_v),
+                    "amount": round(t_p * t_v * 100.0, 2),
+                    "side": t_s,
+                }
+            )
+
+        name = SEED_MAP.get(sym, (sym, infer_market(sym), ""))[0]
+        vol = outer_vol + inner_vol
         return {
-            "symbol": symbol,
-            "bid1": round(base - 0.01, 2),
-            "bid1_vol": r.randint(200, 4500),
-            "ask1": round(base + 0.01, 2),
-            "ask1_vol": r.randint(200, 4500),
+            "symbol": sym,
+            "name": name,
+            "market": infer_market(sym),
+            "price": base,
+            "pre_close": pre_close,
+            "open": open_p,
+            "high": high_p,
+            "low": low_p,
+            "change": change,
+            "pct_chg": pct_chg,
+            "volume": vol,
+            "amount": round(vol * 100.0 * base, 2),
+            "turnover_rate": round(r.uniform(0.8, 12.5), 2),
+            "amplitude": round((high_p - low_p) / max(0.01, pre_close) * 100.0, 2),
+            "vol_ratio": round(r.uniform(0.6, 2.8), 2),
+            "outer_vol": outer_vol,
+            "inner_vol": inner_vol,
+            "bids": bids,
+            "asks": asks,
+            "bid1": bids[0]["price"],
+            "bid1_vol": bids[0]["volume"],
+            "ask1": asks[0]["price"],
+            "ask1_vol": asks[0]["volume"],
+            "bid_ask_diff": diff,
+            "bid_ask_ratio": ratio,
+            "ticks": ticks,
+            "data_source": "mock",
+        }
+
+    def fetch_batch_quotes(self, symbols: list[str]) -> list[dict[str, Any]]:
+        return [self.fetch_order_book(s) for s in symbols if s and len(s.strip()) == 6]
+
+    def fetch_intraday_minute(self, symbol: str) -> dict[str, Any]:
+        from app.collectors.stock_directory import price_precision_for_symbol
+
+        sym = symbol.strip()
+        prec = price_precision_for_symbol(sym)
+        r = _rng(f"minute:{sym}:{latest_trading_day().isoformat()}")
+        pre_close = round(_base_price_for_symbol(sym), prec)
+        cur = round(pre_close * (1.0 + r.uniform(-0.015, 0.02)), prec)
+
+        times: list[str] = []
+        for m in range(121):
+            hh = 9 + (30 + m) // 60
+            mm = (30 + m) % 60
+            times.append(f"{hh:02d}:{mm:02d}")
+        for m in range(1, 121):
+            hh = 13 + m // 60
+            mm = m % 60
+            times.append(f"{hh:02d}:{mm:02d}")
+
+        points: list[dict[str, Any]] = []
+        cum_vol = 0.0
+        cum_amt = 0.0
+        drift = r.uniform(-0.0001, 0.0002)
+        for t in times:
+            cur = round(max(0.01, cur * (1.0 + drift + r.gauss(0, 0.0018))), prec)
+            v = float(r.randint(120, 3600))
+            amt = round(cur * v * 100.0, 2)
+            cum_vol += v
+            cum_amt += amt
+            avg_p = round(cum_amt / (cum_vol * 100.0), prec)
+            pct = round((cur / pre_close - 1.0) * 100.0, 2)
+            points.append(
+                {
+                    "time": t,
+                    "price": cur,
+                    "avg_price": avg_p,
+                    "volume": v,
+                    "amount": amt,
+                    "pct_chg": pct,
+                }
+            )
+        book = self.fetch_order_book(sym)
+        book["price"] = points[-1]["price"]
+        book["pre_close"] = pre_close
+        book["pct_chg"] = points[-1]["pct_chg"]
+        book["change"] = round(points[-1]["price"] - pre_close, prec)
+        return {
+            "symbol": sym,
+            "trade_date": latest_trading_day().isoformat(),
+            "pre_close": pre_close,
+            "points": points,
+            "quote": book,
+            "data_source": "mock",
+        }
+
+    def fetch_market_depth(self, trade_date: date | None = None) -> dict[str, Any]:
+        td = trade_date or latest_trading_day()
+        r = _rng(f"depth:{td.isoformat()}")
+        industries = [
+            ("半导体设备", "688981", "中芯国际"),
+            ("光模块CPO", "300308", "中际旭创"),
+            ("人工智能", "002230", "科大讯飞"),
+            ("新能源汽车", "002594", "比亚迪"),
+            ("券商金融", "300059", "东方财富"),
+            ("创新药", "600276", "恒瑞医药"),
+            ("算力服务器", "000977", "浪潮信息"),
+            ("消费电子", "002475", "立讯精密"),
+            ("动力电池", "300750", "宁德时代"),
+            ("白酒消费", "600519", "贵州茅台"),
+        ]
+        concepts = [
+            ("AI算力", "688256", "寒武纪"),
+            ("国产芯片", "002371", "北方华创"),
+            ("低空经济", "000625", "长安汽车"),
+            ("鸿蒙生态", "002261", "拓维信息"),
+            ("华为汽车", "601127", "赛力斯"),
+            ("存储芯片", "603986", "兆易创新"),
+            ("机器人概念", "300124", "汇川技术"),
+            ("中特估高股息", "601088", "中国神华"),
+        ]
+
+        def _make_sectors(src_list):
+            items = []
+            for name, lead_sym, lead_name in src_list:
+                pct = round(r.uniform(-2.6, 5.4), 2)
+                inflow = round(r.uniform(-18e8, 45e8), 2)
+                items.append(
+                    {
+                        "name": name,
+                        "pct_chg": pct,
+                        "main_net_inflow": inflow,
+                        "up_count": r.randint(12, 68),
+                        "down_count": r.randint(4, 38),
+                        "leader_symbol": lead_sym,
+                        "leader_name": lead_name,
+                        "leader_pct_chg": round(max(pct + 1.5, r.uniform(1.5, 10.0)), 2),
+                    }
+                )
+            items.sort(key=lambda x: x["pct_chg"], reverse=True)
+            return items
+
+        ladder_seed = [
+            ("002261", "拓维信息", 4, "鸿蒙算力", "09:31:15", 3.8e8),
+            ("300308", "中际旭创", 3, "光模块CPO", "09:42:08", 2.9e8),
+            ("002371", "北方华创", 2, "半导体设备", "10:08:22", 2.1e8),
+            ("603019", "中科曙光", 2, "算力服务器", "10:25:40", 1.7e8),
+            ("688256", "寒武纪", 1, "AI算力芯片", "11:12:03", 1.4e8),
+            ("002156", "通富微电", 1, "半导体封测", "13:18:50", 1.1e8),
+            ("300476", "胜宏科技", 1, "PCB算力", "14:05:12", 0.9e8),
+        ]
+        limit_up_ladder = [
+            {
+                "symbol": sym,
+                "name": name,
+                "consecutive_boards": bds,
+                "industry": ind,
+                "first_seal_time": ft,
+                "seal_amount": sa,
+                "pct_chg": 20.0 if sym.startswith(("300", "688")) else 10.0,
+                "turnover_rate": round(r.uniform(6.5, 22.0), 2),
+                "amount": round(r.uniform(8e8, 42e8), 2),
+            }
+            for sym, name, bds, ind, ft, sa in ladder_seed
+        ]
+        broken_pool = [
+            {
+                "symbol": "300418",
+                "name": "昆仑万维",
+                "industry": "人工智能",
+                "pct_chg": round(r.uniform(4.2, 11.5), 2),
+                "broken_count": r.randint(1, 3),
+                "turnover_rate": round(r.uniform(12.0, 26.0), 2),
+                "amount": round(r.uniform(12e8, 35e8), 2),
+            },
+            {
+                "symbol": "000977",
+                "name": "浪潮信息",
+                "industry": "算力服务器",
+                "pct_chg": round(r.uniform(2.5, 6.8), 2),
+                "broken_count": r.randint(1, 2),
+                "turnover_rate": round(r.uniform(9.0, 18.0), 2),
+                "amount": round(r.uniform(15e8, 40e8), 2),
+            },
+        ]
+        limit_down_pool = [
+            {
+                "symbol": "000002",
+                "name": "万科A",
+                "industry": "房地产",
+                "pct_chg": -10.0,
+                "turnover_rate": round(r.uniform(2.5, 7.5), 2),
+                "amount": round(r.uniform(4e8, 12e8), 2),
+            },
+        ]
+        return {
+            "trade_date": td.isoformat(),
+            "industries": _make_sectors(industries),
+            "concepts": _make_sectors(concepts),
+            "limit_up_ladder": limit_up_ladder,
+            "broken_pool": broken_pool,
+            "limit_down_pool": limit_down_pool,
             "data_source": "mock",
         }

@@ -9,6 +9,7 @@ from fastapi import APIRouter, Depends, Query
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from app.config import get_settings
 from app.db.models import AuctionMarketSummary, AuctionSnapshot, AuctionTick
 from app.db.session import get_db
 from app.scheduler.jobs import (
@@ -16,7 +17,7 @@ from app.scheduler.jobs import (
     collect_and_persist_closing_auction,
     settle_morning_auction_and_briefing,
 )
-from app.timezone import latest_trading_day
+from app.timezone import is_closing_auction_available, latest_trading_day
 
 router = APIRouter(prefix="/api/auction", tags=["auction"])
 
@@ -29,6 +30,7 @@ def auction_radar(
 ) -> dict:
     """Complete Auction Radar payload: market regime, 9:26 briefing, core pool sparklines & closing anomalies."""
     td = trade_date or latest_trading_day()
+    allow_closing = is_closing_auction_available(td) or get_settings().data_mode == "mock"
 
     summary_row = db.scalar(select(AuctionMarketSummary).where(AuctionMarketSummary.trade_date == td))
     snaps_rows = db.scalars(
@@ -39,14 +41,15 @@ def auction_radar(
 
     if force_refresh or summary_row is None or not snaps_rows:
         settle_morning_auction_and_briefing(db, trade_date=td, force_live=force_refresh)
-        collect_and_persist_closing_auction(db, trade_date=td, force_live=force_refresh)
+        if allow_closing:
+            collect_and_persist_closing_auction(db, trade_date=td, force_live=force_refresh)
         summary_row = db.scalar(select(AuctionMarketSummary).where(AuctionMarketSummary.trade_date == td))
         snaps_rows = db.scalars(
             select(AuctionSnapshot)
             .where(AuctionSnapshot.trade_date == td)
             .order_by(AuctionSnapshot.gap_pct.desc())
         ).all()
-    elif not any(s.closing_auction_dev is not None for s in snaps_rows):
+    elif allow_closing and not any(s.closing_auction_dev is not None for s in snaps_rows):
         collect_and_persist_closing_auction(db, trade_date=td, force_live=force_refresh)
         snaps_rows = db.scalars(
             select(AuctionSnapshot)
@@ -97,21 +100,25 @@ def auction_radar(
         if s.gap_pct is not None
     ]
 
-    closing_anomalies = sorted(
-        [
-            {
-                "symbol": s.symbol,
-                "name": s.name,
-                "price_1457": s.price_1457,
-                "close_price_1500": s.close_price_1500,
-                "closing_auction_dev": s.closing_auction_dev,
-                "closing_anomaly_type": s.closing_anomaly_type,
-            }
-            for s in snaps_rows
-            if s.closing_auction_dev is not None
-        ],
-        key=lambda x: abs(x["closing_auction_dev"] or 0.0),
-        reverse=True,
+    closing_anomalies = (
+        sorted(
+            [
+                {
+                    "symbol": s.symbol,
+                    "name": s.name,
+                    "price_1457": s.price_1457,
+                    "close_price_1500": s.close_price_1500,
+                    "closing_auction_dev": s.closing_auction_dev,
+                    "closing_anomaly_type": s.closing_anomaly_type,
+                }
+                for s in snaps_rows
+                if s.closing_auction_dev is not None
+            ],
+            key=lambda x: abs(x["closing_auction_dev"] or 0.0),
+            reverse=True,
+        )
+        if allow_closing
+        else []
     )
 
     market_summary = None
@@ -135,6 +142,7 @@ def auction_radar(
         "market_summary": market_summary,
         "core_stocks": core_items,
         "closing_anomalies": closing_anomalies,
+        "closing_available": allow_closing,
     }
 
 
@@ -153,11 +161,10 @@ def stock_auction_ticks(
     ).all()
     if not rows:
         from app.collectors.manager import collector_manager
-        from app.collectors.stock_directory import lookup_stock
         from app.engines.auction_engine import analyze_stock_auction_ticks
 
         ticks, status = collector_manager.get_pre_auction_ticks(sym, trade_date=td, db=db)
-        info = lookup_stock(db, sym)
+        info = collector_manager.resolve_stock_info(sym, db=db, allow_live=True)
         snap = analyze_stock_auction_ticks(sym, info["name"] if info else sym, td, ticks)
         return {"trade_date": td.isoformat(), "symbol": sym, "data_status": status, "snapshot": snap, "ticks": ticks}
 

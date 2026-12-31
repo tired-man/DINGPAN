@@ -4,8 +4,10 @@ import { useEffect, useRef, useState } from "react";
 import {
   Activity,
   BarChart3,
+  Bell,
   Flame,
   FolderSync,
+  Layers,
   LayoutDashboard,
   Palette,
   Radar,
@@ -30,7 +32,7 @@ import type {
   StrategyProfileKey,
 } from "@/lib/types";
 
-export type ActiveTab = "workbench" | "auction" | "stats";
+export type ActiveTab = "workbench" | "depth" | "auction" | "stats";
 
 interface TopStatusBarProps {
   overview: MarketOverview | null;
@@ -44,6 +46,8 @@ interface TopStatusBarProps {
   wsConnected: boolean;
   onSelectStock: (symbol: string) => void;
   onOpenWatchlistSync: () => void;
+  onOpenAlerts: () => void;
+  activeAlertCount: number;
   onOpenSettings: () => void;
   onRefreshAll: () => void;
   refreshing: boolean;
@@ -61,6 +65,8 @@ export function TopStatusBar({
   wsConnected,
   onSelectStock,
   onOpenWatchlistSync,
+  onOpenAlerts,
+  activeAlertCount,
   onOpenSettings,
   onRefreshAll,
   refreshing,
@@ -234,6 +240,19 @@ export function TopStatusBar({
             主研判看板
           </button>
           <button
+            id="nav-depth"
+            type="button"
+            onClick={() => onTabChange("depth")}
+            className={`px-3 py-1.5 rounded text-xs font-medium inline-flex items-center gap-1.5 transition ${
+              activeTab === "depth"
+                ? "bg-sky-500/20 text-sky-300 border border-sky-500/40"
+                : "text-slate-300 hover:bg-terminal-elevated border border-transparent"
+            }`}
+          >
+            <Layers className="w-3.5 h-3.5" />
+            市场深度
+          </button>
+          <button
             id="nav-auction"
             type="button"
             onClick={() => onTabChange("auction")}
@@ -267,6 +286,21 @@ export function TopStatusBar({
           >
             <FolderSync className="w-3.5 h-3.5 text-amber-400" />
             自选同步
+          </button>
+          <button
+            id="nav-alerts-modal"
+            type="button"
+            onClick={onOpenAlerts}
+            className="px-2.5 py-1.5 rounded text-xs font-medium inline-flex items-center gap-1.5 text-slate-300 hover:bg-terminal-elevated border border-transparent transition"
+            title="盘中价格/涨跌幅/量比告警与 Webhook 推送"
+          >
+            <Bell className="w-3.5 h-3.5 text-amber-400" />
+            告警
+            {activeAlertCount > 0 && (
+              <span className="px-1.5 py-0 rounded-full bg-amber-500/25 border border-amber-500/40 text-amber-300 font-mono text-[10px]">
+                {activeAlertCount}
+              </span>
+            )}
           </button>
         </nav>
 

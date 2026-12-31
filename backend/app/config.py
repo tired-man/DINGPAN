@@ -39,11 +39,15 @@ class Settings(BaseSettings):
 
     # Data collection mode: auto | live | mock
     data_mode: str = Field(default="auto", alias="DATA_MODE")
-    # Preferred market data provider: auto | tdx | tencent | akshare | mock
+    # Preferred market data provider: auto | tdx_direct | tdx | tencent | akshare | mock
     data_provider: str = Field(default="auto", alias="DATA_PROVIDER")
     tushare_token: str = Field(default="", alias="TUSHARE_TOKEN")
 
-    # Tongdaxin (通达信 / TDX) local data dir or remote HTTP bridge gateway
+    # Built-in Tongdaxin TCP direct protocol client (no local TDX software required)
+    tdx_direct_enabled: bool = Field(default=True, alias="TDX_DIRECT_ENABLED")
+    tdx_direct_hosts: str = Field(default="", alias="TDX_DIRECT_HOSTS")
+
+    # Optional Tongdaxin (通达信 / TDX) local data dir or remote HTTP bridge gateway
     tdx_data_dir: str = Field(default="", alias="TDX_DATA_DIR")
     tdx_gateway_url: str = Field(default="", alias="TDX_GATEWAY_URL")
     tdx_gateway_token: str = Field(default="", alias="TDX_GATEWAY_TOKEN")
@@ -63,12 +67,20 @@ class Settings(BaseSettings):
     llm_fast_base_url: str = Field(default="", alias="LLM_FAST_BASE_URL")
     llm_fast_api_key: str = Field(default="", alias="LLM_FAST_API_KEY")
 
-    # Lightweight access gate
+    # Lightweight access gate & Cloud Scheduler cron secret
     app_access_password: str = Field(default="", alias="APP_ACCESS_PASSWORD")
     app_secret_key: str = Field(
         default="dingpan-dev-secret-change-in-production",
         alias="APP_SECRET_KEY",
     )
+    cron_secret: str = Field(default="", alias="CRON_SECRET")
+
+    # Optional multi-channel intraday alert webhooks
+    wechat_webhook_url: str = Field(default="", alias="WECHAT_WEBHOOK_URL")
+    feishu_webhook_url: str = Field(default="", alias="FEISHU_WEBHOOK_URL")
+    telegram_bot_token: str = Field(default="", alias="TELEGRAM_BOT_TOKEN")
+    telegram_chat_id: str = Field(default="", alias="TELEGRAM_CHAT_ID")
+    generic_webhook_url: str = Field(default="", alias="GENERIC_WEBHOOK_URL")
 
     # Quantitative defaults
     default_fee_rate: float = Field(default=0.0012, alias="DEFAULT_FEE_RATE")
@@ -90,11 +102,11 @@ class Settings(BaseSettings):
     @classmethod
     def _validate_data_provider(cls, v: str) -> str:
         val = (v or "auto").strip().lower()
-        return val if val in {"auto", "tdx", "tencent", "akshare", "mock"} else "auto"
+        return val if val in {"auto", "tdx_direct", "tdx", "tencent", "akshare", "mock"} else "auto"
 
     @property
     def tdx_configured(self) -> bool:
-        return bool(self.tdx_gateway_url.strip() or self.tdx_data_dir.strip())
+        return bool(self.tdx_gateway_url.strip() or self.tdx_data_dir.strip() or self.tdx_direct_enabled)
 
     @property
     def tdx_mode(self) -> str:
@@ -106,7 +118,12 @@ class Settings(BaseSettings):
             return "gateway"
         if has_dir:
             return "local_dir"
-        return "disabled"
+        return "builtin_tcp" if self.tdx_direct_enabled else "disabled"
+
+    @property
+    def is_ephemeral_db(self) -> bool:
+        u = self.normalized_database_url.lower()
+        return u.startswith("sqlite:////tmp/") or "/tmp/" in u or ":memory:" in u
 
     @property
     def normalized_database_url(self) -> str:

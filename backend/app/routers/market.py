@@ -4,7 +4,10 @@ from __future__ import annotations
 
 import json
 
+from datetime import date
+
 from fastapi import APIRouter, Depends, Query
+from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
@@ -25,6 +28,11 @@ from app.timezone import get_trading_phase, now_shanghai, trading_phase_label
 router = APIRouter(prefix="/api/market", tags=["market"])
 
 
+class BatchQuotesRequest(BaseModel):
+    symbols: list[str] = Field(default_factory=list, max_length=80)
+    force_refresh: bool = False
+
+
 @router.get("/overview")
 def market_overview(
     force_refresh: bool = False,
@@ -43,7 +51,9 @@ def market_overview(
 
     return {
         "indices": indices,
+        "indices_status": idx_status,
         "sentiment": sentiment,
+        "sentiment_status": sent_status,
         "data_status": overall_status,
         "shanghai_time": now_cst.isoformat(),
         "shanghai_display": now_cst.strftime("%Y-%m-%d %H:%M:%S"),
@@ -86,10 +96,95 @@ def market_sentiment_history(
     return {"latest": latest, "history": history}
 
 
+@router.get("/minute/{symbol}")
+def stock_intraday_minute(
+    symbol: str,
+    force_refresh: bool = False,
+    db: Session = Depends(get_db),
+) -> dict:
+    """Return today's 1-minute time-sharing chart (price + VWAP + volume + pre_close + live quote summary)."""
+    ensure_stock_directory_seeded(db)
+    sym = symbol.strip()
+    payload, status = collector_manager.get_intraday_minute(sym, force_live=force_refresh)
+    q = payload.get("quote") or {}
+    q_name = str(q.get("name") or "").strip()
+    if status != "Mock" and q_name and q_name != sym:
+        info = upsert_stock_directory_entry(db, sym, q_name, q.get("market"))
+    else:
+        info = collector_manager.resolve_stock_info(sym, db=db, allow_live=True)
+
+    return {
+        "stock": info,
+        "trade_date": payload.get("trade_date") or now_shanghai().date().isoformat(),
+        "pre_close": payload.get("pre_close", 0.0),
+        "points": payload.get("points", []),
+        "quote": q or None,
+        "data_status": status,
+        "provider": payload.get("data_source", "unknown"),
+        "updated_at": now_shanghai().strftime("%H:%M:%S"),
+    }
+
+
+@router.get("/orderbook/{symbol}")
+def stock_order_book(
+    symbol: str,
+    force_refresh: bool = False,
+    db: Session = Depends(get_db),
+) -> dict:
+    """Return complete 5-level bids/asks, bid-ask ratio/diff, outer/inner vol, and recent trade ticks."""
+    ensure_stock_directory_seeded(db)
+    sym = symbol.strip()
+    book, status = collector_manager.get_order_book(sym, force_live=force_refresh)
+    q_name = str(book.get("name") or "").strip()
+    if status != "Mock" and q_name and q_name != sym:
+        info = upsert_stock_directory_entry(db, sym, q_name, book.get("market"))
+    else:
+        info = collector_manager.resolve_stock_info(sym, db=db, allow_live=True)
+
+    return {
+        "stock": info,
+        "data_status": status,
+        "provider": book.get("data_source", "unknown"),
+        "updated_at": now_shanghai().strftime("%H:%M:%S"),
+        "book": book,
+    }
+
+
+@router.post("/quotes/batch")
+def batch_realtime_quotes(
+    payload: BatchQuotesRequest,
+    db: Session = Depends(get_db),
+) -> dict:
+    """Batch real-time quotes for watchlist items (single upstream request)."""
+    quotes, status = collector_manager.get_batch_quotes(
+        payload.symbols, force_live=payload.force_refresh
+    )
+    return {
+        "data_status": status,
+        "updated_at": now_shanghai().strftime("%H:%M:%S"),
+        "items": quotes,
+    }
+
+
+@router.get("/depth")
+def market_depth_overview(
+    trade_date: date | None = None,
+    force_refresh: bool = False,
+) -> dict:
+    """Industry & concept sector rankings, consecutive-board limit-up ladder, broken & limit-down pools."""
+    depth, status = collector_manager.get_market_depth(trade_date=trade_date, force_live=force_refresh)
+    return {
+        "data_status": status,
+        "updated_at": now_shanghai().strftime("%H:%M:%S"),
+        **depth,
+    }
+
+
 @router.get("/kline/{symbol}")
 def stock_kline_with_technicals(
     symbol: str,
-    period: str = Query(default="daily", pattern="^(daily|weekly|monthly)$"),
+    period: str = Query(default="daily", pattern="^(5m|15m|30m|60m|daily|weekly|monthly)$"),
+    adjust: str = Query(default="qfq", pattern="^(qfq|hfq|none)$"),
     count: int = Query(default=120, ge=20, le=300),
     force_refresh: bool = False,
     db: Session = Depends(get_db),
@@ -97,7 +192,9 @@ def stock_kline_with_technicals(
     """Return K-line bars enriched with MA/BOLL/MACD/RSI/KDJ, pattern signals, key levels & news markers."""
     ensure_stock_directory_seeded(db)
     sym = symbol.strip()
-    bars, status = collector_manager.get_kline(sym, period=period, count=count, force_live=force_refresh)
+    bars, status = collector_manager.get_kline(
+        sym, period=period, count=count, adjust=adjust, force_live=force_refresh
+    )
 
     # Persist real Chinese name embedded in live K-line (e.g. from Tencent qt / TDX) if available
     bar_name = str(bars[-1].get("name") or "").strip() if bars else ""
@@ -107,32 +204,35 @@ def stock_kline_with_technicals(
         info = collector_manager.resolve_stock_info(sym, db=db, allow_live=True)
 
     tech = compute_technical_analysis(bars, price_precision=price_precision_for_symbol(sym))
-    flow, _ = collector_manager.get_capital_flow(sym, force_live=force_refresh)
+    flow, flow_status = collector_manager.get_capital_flow(sym, force_live=force_refresh)
 
     # Find related news markers matching symbol or name for K-line event annotations
-    news_rows = db.scalars(
-        select(NewsItem).order_by(NewsItem.published_at.desc()).limit(60)
-    ).all()
     event_markers: list[dict] = []
-    for n in news_rows:
-        if sym in (n.related_stocks_json or "") or (info["name"] != sym and info["name"] in (n.title + n.content)):
-            event_markers.append(
-                {
-                    "id": n.id,
-                    "trade_date": n.published_at.date().isoformat() if n.published_at else None,
-                    "title": n.title,
-                    "sentiment": n.sentiment,
-                    "impact_level": n.impact_level,
-                    "summary": n.ai_summary or n.title,
-                }
-            )
-            if len(event_markers) >= 12:
-                break
+    if period in {"daily", "weekly", "monthly"}:
+        news_rows = db.scalars(
+            select(NewsItem).order_by(NewsItem.published_at.desc()).limit(60)
+        ).all()
+        for n in news_rows:
+            if sym in (n.related_stocks_json or "") or (info["name"] != sym and info["name"] in (n.title + n.content)):
+                event_markers.append(
+                    {
+                        "id": n.id,
+                        "trade_date": n.published_at.date().isoformat() if n.published_at else None,
+                        "title": n.title,
+                        "sentiment": n.sentiment,
+                        "impact_level": n.impact_level,
+                        "summary": n.ai_summary or n.title,
+                    }
+                )
+                if len(event_markers) >= 12:
+                    break
 
     return {
         "stock": info,
         "period": period,
+        "adjust": adjust,
         "data_status": status,
+        "flow_data_status": flow_status,
         "bars": tech["indicators"],
         "latest": tech["latest"],
         "signals": tech["signals"],

@@ -31,7 +31,7 @@ logger = logging.getLogger("dingpan.ai.analyzer")
 def _score_dimensions_quant(
     strategy_key: str,
     tech: dict[str, Any],
-    flow: dict[str, Any],
+    flow: dict[str, Any] | None,
     sentiment: dict[str, Any],
     auction: dict[str, Any] | None,
     related_news: list[dict[str, Any]],
@@ -57,18 +57,21 @@ def _score_dimensions_quant(
             auction_adj += max(-8.0, min(8.0, gap * 1.2))
     sent_score = max(5.0, min(95.0, mkt_sent + auction_adj))
 
-    # 3. Capital flow dimension (0-100)
-    main_ratio = float(flow.get("main_net_ratio", 0.0))
-    five_day = float(flow.get("five_day_net_inflow", 0.0))
-    margin_chg = float(flow.get("margin_balance_change_pct", 0.0))
-    cap_score = 50.0 + max(-25.0, min(25.0, main_ratio * 3.0))
-    if five_day > 0:
-        cap_score += 10.0 if strategy_key == "swing_trend" else 6.0
-    elif five_day < 0:
-        cap_score -= 10.0 if strategy_key == "swing_trend" else 6.0
-    if strategy_key == "swing_trend":
-        cap_score += max(-8.0, min(8.0, margin_chg * 2.5))
-    cap_score = max(5.0, min(95.0, cap_score))
+    # 3. Capital flow dimension (0-100) — neutral 50.0 if live capital flow is unavailable/Mock
+    if flow:
+        main_ratio = float(flow.get("main_net_ratio", 0.0))
+        five_day = float(flow.get("five_day_net_inflow", 0.0))
+        margin_chg = float(flow.get("margin_balance_change_pct", 0.0))
+        cap_score = 50.0 + max(-25.0, min(25.0, main_ratio * 3.0))
+        if five_day > 0:
+            cap_score += 10.0 if strategy_key == "swing_trend" else 6.0
+        elif five_day < 0:
+            cap_score -= 10.0 if strategy_key == "swing_trend" else 6.0
+        if strategy_key == "swing_trend":
+            cap_score += max(-8.0, min(8.0, margin_chg * 2.5))
+        cap_score = max(5.0, min(95.0, cap_score))
+    else:
+        cap_score = 50.0
 
     # 4. News / catalyst dimension (0-100)
     news_score = 50.0
@@ -111,11 +114,12 @@ def _build_rule_fallback_result(
     dim_scores: dict[str, float],
     overall_score: float,
     tech: dict[str, Any],
-    flow: dict[str, Any],
+    flow: dict[str, Any] | None,
     sentiment: dict[str, Any],
     auction: dict[str, Any] | None,
     related_news: list[dict[str, Any]],
 ) -> dict[str, Any]:
+    prec = int(stock.get("price_precision") or price_precision_for_symbol(stock["symbol"]))
     latest = tech.get("latest") or {}
     close_p = float(latest.get("close") or 0.0)
     pct_chg = float(latest.get("pct_chg") or 0.0)
@@ -123,9 +127,9 @@ def _build_rule_fallback_result(
     rsi14 = latest.get("rsi14")
     vol_ratio = latest.get("vol_ratio")
     key_levels = tech.get("key_levels") or {}
-    supports = key_levels.get("support_levels") or [round(close_p * 0.96, 2)]
-    resistances = key_levels.get("resistance_levels") or [round(close_p * 1.05, 2)]
-    invalidation = key_levels.get("invalidation_level") or round(close_p * 0.93, 2)
+    supports = key_levels.get("support_levels") or [round(close_p * 0.96, prec)]
+    resistances = key_levels.get("resistance_levels") or [round(close_p * 1.05, prec)]
+    invalidation = key_levels.get("invalidation_level") or round(close_p * 0.93, prec)
 
     # Scenario probabilities calibrated to overall_score
     bull_p = int(round(max(12, min(72, (overall_score - 15) * 0.85))))
@@ -136,8 +140,12 @@ def _build_rule_fallback_result(
     neut_p += diff
 
     sig_names = [s["name"] for s in (tech.get("signals") or [])][:3] or ["均线震荡整理"]
-    main_net_yi = float(flow.get("main_net_inflow", 0.0)) / 1e8
-    five_day_yi = float(flow.get("five_day_net_inflow", 0.0)) / 1e8
+    if flow:
+        main_net_yi = float(flow.get("main_net_inflow", 0.0)) / 1e8
+        five_day_yi = float(flow.get("five_day_net_inflow", 0.0)) / 1e8
+        flow_desc = f"资金面当日主力净流入 {main_net_yi:+.2f} 亿元（近5日累计 {five_day_yi:+.2f} 亿元）。"
+    else:
+        flow_desc = "资金面：暂无实盘主力资金数据（已按中性基准评估，未采用模拟数据）。"
 
     auction_desc = "暂无当日早盘竞价留档"
     if auction and auction.get("gap_pct") is not None:
@@ -157,10 +165,11 @@ def _build_rule_fallback_result(
         else "暂无直接点名高优公告/快讯，以板块与大势联动为主"
     )
 
+    ma20_str = f"{ma20:.{prec}f}" if isinstance(ma20, (int, float)) else "-"
     reasoning = (
-        f"【{strategy_preset.label}视角 · 规则量化推演】{stock['name']}({stock['symbol']}) 最新收盘 {close_p:.2f}（{pct_chg:+.2f}%），"
-        f"MA20={ma20 if ma20 is not None else '-'}，RSI14={rsi14 if rsi14 is not None else '-'}，量比={vol_ratio if vol_ratio is not None else '-'}，"
-        f"技术形态触发：{', '.join(sig_names)}。资金面当日主力净流入 {main_net_yi:+.2f} 亿元（近5日累计 {five_day_yi:+.2f} 亿元）。"
+        f"【{strategy_preset.label}视角 · 规则量化推演】{stock['name']}({stock['symbol']}) 最新价 {close_p:.{prec}f}（{pct_chg:+.2f}%），"
+        f"MA20={ma20_str}，RSI14={rsi14 if rsi14 is not None else '-'}，量比={vol_ratio if vol_ratio is not None else '-'}，"
+        f"技术形态触发：{', '.join(sig_names)}。{flow_desc}"
         f"竞价端：{auction_desc}。大环境全市场情绪温度 {sentiment.get('sentiment_score', 50)} 分（{sentiment.get('sentiment_cycle', '修复')}周期，"
         f"涨停 {sentiment.get('limit_up_count', 0)} 家、炸板率 {sentiment.get('broken_board_rate', 0)}%）。消息面：{news_desc}。"
     )
@@ -174,23 +183,23 @@ def _build_rule_fallback_result(
             "bullish": {
                 "label": "乐观情景（1-5交易日）",
                 "probability": bull_p,
-                "target_range": f"{resistances[0]:.2f} - {resistances[-1]:.2f}",
-                "trigger_condition": f"放量站稳 {resistances[0]:.2f} 且主力净流入持续为正",
-                "description": f"若大盘维持{sentiment.get('sentiment_cycle', '修复')}或升温且量比保持 >1.2，有望向上测试阻力区 {resistances[0]:.2f}。",
+                "target_range": f"{resistances[0]:.{prec}f} - {resistances[-1]:.{prec}f}",
+                "trigger_condition": f"放量站稳 {resistances[0]:.{prec}f} 且主力资金承接为正",
+                "description": f"若大盘维持{sentiment.get('sentiment_cycle', '修复')}或升温且量比保持 >1.2，有望向上测试阻力区 {resistances[0]:.{prec}f}。",
             },
             "neutral": {
                 "label": "中性震荡（1-5交易日）",
                 "probability": neut_p,
-                "target_range": f"{supports[0]:.2f} - {resistances[0]:.2f}",
-                "trigger_condition": f"量能温和缩量，股价在 {supports[0]:.2f} 至 {resistances[0]:.2f} 区间换手",
+                "target_range": f"{supports[0]:.{prec}f} - {resistances[0]:.{prec}f}",
+                "trigger_condition": f"量能温和缩量，股价在 {supports[0]:.{prec}f} 至 {resistances[0]:.{prec}f} 区间换手",
                 "description": "存量博弈下围绕短期均线消化浮筹，等待板块催化或情绪周期明朗。",
             },
             "bearish": {
                 "label": "悲观情景（1-5交易日）",
                 "probability": bear_p,
-                "target_range": f"{invalidation:.2f} - {supports[0]:.2f}",
-                "trigger_condition": f"放量跌破支撑位 {supports[0]:.2f} 或情绪转入退潮/炸板率骤升",
-                "description": f"若有效跌穿逻辑失效位 {invalidation:.2f} 且主力持续流出，需防范加速回撤。",
+                "target_range": f"{invalidation:.{prec}f} - {supports[0]:.{prec}f}",
+                "trigger_condition": f"放量跌破支撑位 {supports[0]:.{prec}f} 或情绪转入退潮/炸板率骤升",
+                "description": f"若有效跌穿逻辑失效位 {invalidation:.{prec}f} 且资金持续流出，需防范加速回撤。",
             },
         },
         "key_levels": {
@@ -199,7 +208,7 @@ def _build_rule_fallback_result(
             "invalidation_level": invalidation,
         },
         "reasoning": reasoning,
-        "ai_summary": f"{strategy_preset.short_label}评分 {overall_score}（{_direction_from_score(overall_score)}）：支撑 {supports[0]:.2f} / 阻力 {resistances[0]:.2f}",
+        "ai_summary": f"{strategy_preset.short_label}评分 {overall_score}（{_direction_from_score(overall_score)}）：支撑 {supports[0]:.{prec}f} / 阻力 {resistances[0]:.{prec}f}",
         "analysis_mode": "rule_fallback",
     }
 
@@ -211,10 +220,12 @@ def analyze_stock_multidimensional(
     custom_weights: dict[str, float] | None = None,
     entry_basis: str = "t_close",
     persist_signal: bool = True,
+    allow_llm: bool = True,
 ) -> dict[str, Any]:
-    """Run full 4-dimensional analysis (LLM_REASONING_MODEL or rule fallback) and log strategy_signals."""
+    """Run full 4-dimensional analysis (LLM_REASONING_MODEL when `allow_llm=True` or rule fallback)."""
     sym = symbol.strip()
     preset, weights = resolve_strategy_weights(strategy_profile, custom_weights)
+    settings = get_settings()
 
     # Gather 5 inputs: technicals, capital flow, auction snapshot, related news, market sentiment
     bars, kline_status = collector_manager.get_kline(sym, period="daily", count=120)
@@ -225,7 +236,9 @@ def analyze_stock_multidimensional(
         stock = collector_manager.resolve_stock_info(sym, db=db, allow_live=True)
 
     tech = compute_technical_analysis(bars, price_precision=price_precision_for_symbol(sym))
-    flow, _ = collector_manager.get_capital_flow(sym)
+    raw_flow, flow_status = collector_manager.get_capital_flow(sym)
+    # Isolate Mock capital flow when not explicitly in mock mode so fake numbers never pollute analysis
+    effective_flow = raw_flow if (flow_status != "Mock" or settings.data_mode == "mock") else None
     sentiment = collect_and_persist_sentiment(db)
 
     td = latest_trading_day()
@@ -233,7 +246,11 @@ def analyze_stock_multidimensional(
         AuctionSnapshot.trade_date == td, AuctionSnapshot.symbol == sym
     ).first()
     auction_data: dict[str, Any] | None = None
-    if snap_row and snap_row.gap_pct is not None:
+    if (
+        snap_row
+        and snap_row.gap_pct is not None
+        and (snap_row.auction_source != "mock" or settings.data_mode == "mock")
+    ):
         auction_data = {
             "gap_pct": snap_row.gap_pct,
             "auction_volume": snap_row.auction_volume,
@@ -266,10 +283,10 @@ def analyze_stock_multidimensional(
             if len(related_news) >= 6:
                 break
 
-    dim_scores = _score_dimensions_quant(preset.key, tech, flow, sentiment, auction_data, related_news)
+    dim_scores = _score_dimensions_quant(preset.key, tech, effective_flow, sentiment, auction_data, related_news)
     overall_score = _weighted_overall(dim_scores, weights)
 
-    # Start from quantitative baseline; upgrade via LLM_REASONING_MODEL if configured
+    # Start from quantitative baseline; upgrade via LLM_REASONING_MODEL ONLY when allow_llm=True & configured
     result = _build_rule_fallback_result(
         stock=stock,
         strategy_preset=preset,
@@ -277,13 +294,13 @@ def analyze_stock_multidimensional(
         dim_scores=dim_scores,
         overall_score=overall_score,
         tech=tech,
-        flow=flow,
+        flow=effective_flow,
         sentiment=sentiment,
         auction=auction_data,
         related_news=related_news,
     )
 
-    if get_settings().llm_configured:
+    if allow_llm and settings.llm_configured:
         context_payload = {
             "stock": stock,
             "strategy_profile": preset.key,
@@ -292,8 +309,8 @@ def analyze_stock_multidimensional(
             "latest_bar": tech["latest"],
             "technical_signals": tech["signals"],
             "quant_key_levels": tech["key_levels"],
-            "capital_flow": flow,
-            "auction_snapshot": auction_data,
+            "capital_flow": effective_flow or {"note": "暂无实盘主力资金数据"},
+            "auction_snapshot": auction_data or {"note": "暂无当日实盘竞价留档"},
             "market_sentiment": {
                 "sentiment_score": sentiment["sentiment_score"],
                 "sentiment_cycle": sentiment["sentiment_cycle"],
@@ -302,13 +319,14 @@ def analyze_stock_multidimensional(
                 "broken_board_rate": sentiment["broken_board_rate"],
                 "max_consecutive_boards": sentiment["max_consecutive_boards"],
                 "prev_limit_up_premium": sentiment["prev_limit_up_premium"],
+                "data_source": sentiment.get("data_source", "unknown"),
             },
             "related_news": related_news,
             "baseline_dimension_scores": dim_scores,
         }
         schema_prompt = (
             f"{preset.system_prompt}\n"
-            "请严格输出如下结构的JSON（概率之和必须等于100，严禁输出空泛套话，reasoning必须引用输入的具体数值）：\n"
+            "请严格输出如下结构的JSON（概率之和必须等于100，严禁输出空泛套话，reasoning必须引用输入的具体数值；若某项输入注明暂无实盘数据则不得编造数字）：\n"
             '{"overall_score": 0-100, "signal_direction": "bullish|neutral|bearish", '
             '"dimension_scores": {"news": 0-100, "sentiment": 0-100, "capital": 0-100, "technical": 0-100}, '
             '"trend_scenarios": {"bullish": {"label":"乐观情景","probability":45,"target_range":"..","trigger_condition":"..","description":".."}, '
@@ -354,7 +372,8 @@ def analyze_stock_multidimensional(
         "pct_chg": tech["latest"].get("pct_chg"),
         "turnover_rate": tech["latest"].get("turnover_rate"),
         "vol_ratio": tech["latest"].get("vol_ratio"),
-        "main_net_inflow": flow.get("main_net_inflow"),
+        "main_net_inflow": effective_flow.get("main_net_inflow") if effective_flow else None,
+        "flow_data_status": flow_status,
         "auction": auction_data,
         "market_sentiment_score": sentiment.get("sentiment_score"),
         "sentiment_cycle": sentiment.get("sentiment_cycle"),

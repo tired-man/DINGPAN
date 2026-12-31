@@ -330,3 +330,43 @@ class StockDirectory(Base):
     updated_at: Mapped[datetime] = mapped_column(
         ShanghaiDateTime, nullable=False, default=now_shanghai, onupdate=now_shanghai
     )
+
+
+class PriceAlert(Base):
+    """盘中价格/涨跌幅/量比异动告警规则表。"""
+
+    __tablename__ = "price_alerts"
+    __table_args__ = (Index("ix_price_alerts_sym_enabled", "symbol", "enabled"),)
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    symbol: Mapped[str] = mapped_column(String(12), nullable=False, index=True)
+    name: Mapped[str] = mapped_column(String(64), nullable=False, default="")
+    alert_type: Mapped[str] = mapped_column(String(24), nullable=False)  # price_above|price_below|pct_above|pct_below|vol_ratio_above
+    threshold: Mapped[float] = mapped_column(Float, nullable=False)
+    enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True, index=True)
+    cooldown_minutes: Mapped[int] = mapped_column(Integer, nullable=False, default=30)
+    channels_json: Mapped[str] = mapped_column(Text, nullable=False, default='["web","webhook"]')
+    note: Mapped[str] = mapped_column(String(200), nullable=False, default="")
+    last_triggered_at: Mapped[datetime | None] = mapped_column(ShanghaiDateTime, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(ShanghaiDateTime, nullable=False, default=now_shanghai)
+    updated_at: Mapped[datetime] = mapped_column(
+        ShanghaiDateTime, nullable=False, default=now_shanghai, onupdate=now_shanghai
+    )
+
+
+class AlertEvent(Base):
+    """盘中告警触发历史流水表。"""
+
+    __tablename__ = "alert_events"
+    __table_args__ = (Index("ix_alert_events_time", "triggered_at"),)
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    alert_id: Mapped[int | None] = mapped_column(Integer, nullable=True, index=True)
+    symbol: Mapped[str] = mapped_column(String(12), nullable=False, index=True)
+    name: Mapped[str] = mapped_column(String(64), nullable=False, default="")
+    alert_type: Mapped[str] = mapped_column(String(24), nullable=False)
+    message: Mapped[str] = mapped_column(Text, nullable=False)
+    trigger_price: Mapped[float | None] = mapped_column(Float, nullable=True)
+    trigger_pct: Mapped[float | None] = mapped_column(Float, nullable=True)
+    channels_notified_json: Mapped[str] = mapped_column(Text, nullable=False, default="[]")
+    triggered_at: Mapped[datetime] = mapped_column(ShanghaiDateTime, nullable=False, default=now_shanghai)

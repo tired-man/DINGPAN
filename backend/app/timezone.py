@@ -59,7 +59,41 @@ CN_STATIC_HOLIDAYS: set[date] = {
     date(2026, 9, 25),
     date(2026, 10, 1), date(2026, 10, 2), date(2026, 10, 5),
     date(2026, 10, 6), date(2026, 10, 7),
+    # 2027 (statutory CN exchange closure baseline; overridden if exchange calendar synced)
+    date(2027, 1, 1),
+    date(2027, 2, 5), date(2027, 2, 8), date(2027, 2, 9),
+    date(2027, 2, 10), date(2027, 2, 11), date(2027, 2, 12),
+    date(2027, 4, 5),
+    date(2027, 5, 3), date(2027, 5, 4), date(2027, 5, 5),
+    date(2027, 6, 9),
+    date(2027, 9, 15),
+    date(2027, 10, 1), date(2027, 10, 4), date(2027, 10, 5),
+    date(2027, 10, 6), date(2027, 10, 7),
+    # 2028
+    date(2028, 1, 3),
+    date(2028, 1, 25), date(2028, 1, 26), date(2028, 1, 27),
+    date(2028, 1, 28), date(2028, 1, 31), date(2028, 2, 1),
+    date(2028, 4, 4),
+    date(2028, 5, 1), date(2028, 5, 2), date(2028, 5, 3),
+    date(2028, 5, 29),
+    date(2028, 10, 2), date(2028, 10, 3), date(2028, 10, 4),
+    date(2028, 10, 5), date(2028, 10, 6),
 }
+
+# Dynamically synced exchange open days (populated when live calendar sync succeeds)
+_DYNAMIC_TRADING_DAYS: set[date] = set()
+_DYNAMIC_CALENDAR_RANGE: tuple[date, date] | None = None
+
+
+def register_exchange_trading_days(days: list[date] | set[date]) -> int:
+    """Register authoritative exchange trading calendar dates for accurate holiday handling."""
+    global _DYNAMIC_TRADING_DAYS, _DYNAMIC_CALENDAR_RANGE
+    cleaned = {d for d in days if isinstance(d, date)}
+    if not cleaned:
+        return 0
+    _DYNAMIC_TRADING_DAYS = cleaned
+    _DYNAMIC_CALENDAR_RANGE = (min(cleaned), max(cleaned))
+    return len(cleaned)
 
 
 def now_shanghai() -> datetime:
@@ -82,13 +116,28 @@ def to_shanghai(dt: datetime | None) -> datetime | None:
 
 
 def is_trading_day(d: date | None = None) -> bool:
-    """Return True if d is a weekday and not a known A-share holiday."""
+    """Return True if d is a trading day (dynamic exchange calendar first, else weekday & static holidays)."""
     target = d or today_shanghai()
+    if _DYNAMIC_CALENDAR_RANGE is not None:
+        lo, hi = _DYNAMIC_CALENDAR_RANGE
+        if lo <= target <= hi:
+            return target in _DYNAMIC_TRADING_DAYS
     if target.weekday() >= 5:
         return False
     if target in CN_STATIC_HOLIDAYS:
         return False
     return True
+
+
+def is_closing_auction_available(trade_date: date, dt: datetime | None = None) -> bool:
+    """Return True only if closing auction (14:57-15:00) data can legitimately exist for `trade_date`."""
+    cur = to_shanghai(dt) if dt is not None else now_shanghai()
+    assert cur is not None
+    if trade_date < cur.date():
+        return True
+    if trade_date > cur.date():
+        return False
+    return cur.time() >= time(14, 57)
 
 
 def prev_trading_day(d: date | None = None) -> date:

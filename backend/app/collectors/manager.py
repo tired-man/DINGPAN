@@ -30,6 +30,7 @@ from app.collectors.stock_directory import (
     upsert_stock_directory_entry,
 )
 from app.collectors.tdx_adapter import TdxAdapter
+from app.collectors.tdx_direct_adapter import TdxDirectAdapter
 from app.collectors.tencent_adapter import TencentSinaAdapter
 from app.collectors.tushare_adapter import TushareProAdapter
 from app.config import get_settings
@@ -63,10 +64,11 @@ class _TTLCache:
 
 
 class DataCollectorManager:
-    """Orchestrates TDX, Tencent/Sina, AKShare, Tushare Pro, local cache, and structured Mock fallback."""
+    """Orchestrates TDX (gateway/dir & built-in TCP), Tencent/Sina, AKShare, Tushare Pro, cache & Mock."""
 
     def __init__(self) -> None:
         self.tdx = TdxAdapter()
+        self.tdx_direct = TdxDirectAdapter()
         self.tencent = TencentSinaAdapter()
         self.akshare = AKShareAdapter()
         self.tushare = TushareProAdapter()
@@ -83,12 +85,16 @@ class DataCollectorManager:
         if pref == "mock" or settings.data_mode == "mock":
             return []
 
-        # Skip TDX automatically when neither TDX_GATEWAY_URL nor TDX_DATA_DIR is configured
-        available = [
-            (name, fn)
-            for name, fn in candidates
-            if name != "tdx" or self.tdx.is_available
-        ]
+        available = []
+        for name, fn in candidates:
+            if name == "tdx" and not self.tdx.is_available:
+                continue
+            if name == "tdx_direct" and not self.tdx_direct.is_available:
+                continue
+            if name == "tushare" and not self.tushare.enabled:
+                continue
+            available.append((name, fn))
+
         if pref == "auto":
             return available
 
@@ -119,19 +125,19 @@ class DataCollectorManager:
                 effective: DataSourceStatus = "Mock" if orig_status == "Mock" else "Cached"
                 return val, effective
 
-        # 2. Outside trading hours in `auto` mode: prefer any non-Mock stale cache or DB cache first
+        # 2. Outside trading hours in `auto` mode: prefer any non-Mock stale cache or non-Mock DB cache first
         if mode == "auto" and not force_live and not active_window:
             stale = self.cache.get(cache_key, allow_stale=True)
             if stale is not None and stale[1] != "Mock":
                 self.cache.set(cache_key, stale[0], ttl=OFF_HOURS_CACHE_TTL, status="Cached")
-                runtime_state.mark_data_status("Cached", provider="cache")
+                runtime_state.mark_data_status("Cached", provider="cache", endpoint=endpoint_key)
                 return stale[0], "Cached"
             if db_cache_fn is not None:
                 try:
                     db_val = db_cache_fn()
                     if db_val:
                         self.cache.set(cache_key, db_val, ttl=OFF_HOURS_CACHE_TTL, status="Cached")
-                        runtime_state.mark_data_status("Cached", provider="database")
+                        runtime_state.mark_data_status("Cached", provider="database", endpoint=endpoint_key)
                         return db_val, "Cached"
                 except Exception:
                     pass
@@ -148,7 +154,7 @@ class DataCollectorManager:
                     data = fn()
                     self.breaker.record_success(cb_key)
                     self.cache.set(cache_key, data, ttl=eff_ttl, status="Live")
-                    runtime_state.mark_data_status("Live", provider=prov_name, error=None)
+                    runtime_state.mark_data_status("Live", provider=prov_name, error=None, endpoint=endpoint_key)
                     return data, "Live"
                 except NotImplementedError:
                     continue
@@ -162,12 +168,12 @@ class DataCollectorManager:
                         exc,
                     )
             if last_exc is not None:
-                runtime_state.mark_data_status("Cached", error=f"{endpoint_key}: {last_exc}")
+                runtime_state.mark_data_status("Cached", error=f"{endpoint_key}: {last_exc}", endpoint=endpoint_key)
 
-        # 4. Degrade to stale memory cache (non-Mock preferred) -> DB cache -> structured Mock
+        # 4. Degrade to stale memory cache (non-Mock preferred) -> non-Mock DB cache -> structured Mock
         stale = self.cache.get(cache_key, allow_stale=True)
         if stale is not None and stale[1] != "Mock":
-            runtime_state.mark_data_status("Cached", provider="cache")
+            runtime_state.mark_data_status("Cached", provider="cache", endpoint=endpoint_key)
             return stale[0], "Cached"
 
         if db_cache_fn is not None:
@@ -175,14 +181,14 @@ class DataCollectorManager:
                 db_val = db_cache_fn()
                 if db_val:
                     self.cache.set(cache_key, db_val, ttl=180.0, status="Cached")
-                    runtime_state.mark_data_status("Cached", provider="database")
+                    runtime_state.mark_data_status("Cached", provider="database", endpoint=endpoint_key)
                     return db_val, "Cached"
             except Exception:
                 pass
 
         mock_data = mock_fn()
         self.cache.set(cache_key, mock_data, ttl=min(ttl, 45.0), status="Mock")
-        runtime_state.mark_data_status("Mock", provider="mock")
+        runtime_state.mark_data_status("Mock", provider="mock", endpoint=endpoint_key)
         return mock_data, "Mock"
 
     def resolve_stock_info(
@@ -260,11 +266,19 @@ class DataCollectorManager:
     def get_market_breadth(
         self, db: Session | None = None, force_live: bool = False
     ) -> tuple[dict[str, Any], DataSourceStatus]:
+        latest_td = latest_trading_day()
+
         def _db_fallback():
             if db is None:
                 return None
             snap = db.scalar(
-                select(MarketSentimentSnapshot).order_by(MarketSentimentSnapshot.snapshot_time.desc()).limit(1)
+                select(MarketSentimentSnapshot)
+                .where(
+                    MarketSentimentSnapshot.data_source != "mock",
+                    MarketSentimentSnapshot.trade_date >= latest_td,
+                )
+                .order_by(MarketSentimentSnapshot.snapshot_time.desc())
+                .limit(1)
             )
             if not snap:
                 return None
@@ -295,11 +309,14 @@ class DataCollectorManager:
             force_live=force_live,
             db_cache_fn=_db_fallback,
         )
-        # Refine vol_change_ratio vs prior day's last snapshot if live defaulted to 1.0
+        # Refine vol_change_ratio vs prior day's last real snapshot if live defaulted to 1.0
         if db is not None and status == "Live" and data.get("total_market_amount", 0) > 0:
             prev_snap = db.scalar(
                 select(MarketSentimentSnapshot)
-                .where(MarketSentimentSnapshot.trade_date < data["trade_date"])
+                .where(
+                    MarketSentimentSnapshot.trade_date < data["trade_date"],
+                    MarketSentimentSnapshot.data_source != "mock",
+                )
                 .order_by(MarketSentimentSnapshot.trade_date.desc(), MarketSentimentSnapshot.snapshot_time.desc())
                 .limit(1)
             )
@@ -316,7 +333,10 @@ class DataCollectorManager:
             if db is None:
                 return None
             rows = db.scalars(
-                select(NewsItem).order_by(NewsItem.published_at.desc()).limit(limit)
+                select(NewsItem)
+                .where(~NewsItem.source.ilike("%mock%"), ~NewsItem.source.ilike("%模拟%"))
+                .order_by(NewsItem.published_at.desc())
+                .limit(limit)
             ).all()
             if not rows:
                 return None
@@ -351,19 +371,108 @@ class DataCollectorManager:
         )
 
     def get_kline(
-        self, symbol: str, period: str = "daily", count: int = 120, force_live: bool = False
+        self,
+        symbol: str,
+        period: str = "daily",
+        count: int = 120,
+        adjust: str = "qfq",
+        force_live: bool = False,
     ) -> tuple[list[dict[str, Any]], DataSourceStatus]:
         sym = symbol.strip()
+        adj = adjust if adjust in {"qfq", "hfq", "none"} else "qfq"
+        is_min = period in {"5m", "15m", "30m", "60m"}
+        ttl = 20.0 if is_min else 90.0
+
+        def _call_kline(adapter_fn):
+            try:
+                return adapter_fn(sym, period=period, count=count, adjust=adj)
+            except TypeError:
+                return adapter_fn(sym, period=period, count=count)
+
+        providers: list[tuple[str, Callable[[], Any]]] = [
+            ("tencent", lambda: _call_kline(self.tencent.fetch_kline)),
+            ("tdx_direct", lambda: _call_kline(self.tdx_direct.fetch_kline)),
+            ("akshare", lambda: _call_kline(self.akshare.fetch_kline)),
+        ]
+        if not is_min:
+            providers.insert(0, ("tdx", lambda: _call_kline(self.tdx.fetch_kline)))
         return self._run_with_fallback(
-            cache_key=f"kline:{sym}:{period}:{count}",
+            cache_key=f"kline:{sym}:{period}:{adj}:{count}",
             endpoint_key="kline",
+            providers=providers,
+            mock_fn=lambda: self.mock.fetch_kline(sym, period=period, count=count, adjust=adj),
+            ttl=ttl,
+            force_live=force_live,
+        )
+
+    def get_intraday_minute(
+        self, symbol: str, force_live: bool = False
+    ) -> tuple[dict[str, Any], DataSourceStatus]:
+        """Fetch today's 1-minute time-sharing chart (price + VWAP + volume)."""
+        sym = symbol.strip()
+        return self._run_with_fallback(
+            cache_key=f"minute:{sym}",
+            endpoint_key="minute",
             providers=[
-                ("tdx", lambda: self.tdx.fetch_kline(sym, period=period, count=count)),
-                ("tencent", lambda: self.tencent.fetch_kline(sym, period=period, count=count)),
-                ("akshare", lambda: self.akshare.fetch_kline(sym, period=period, count=count)),
+                ("tencent", lambda: self.tencent.fetch_intraday_minute(sym)),
+                ("tdx_direct", lambda: self.tdx_direct.fetch_intraday_minute(sym)),
             ],
-            mock_fn=lambda: self.mock.fetch_kline(sym, period=period, count=count),
-            ttl=90.0,
+            mock_fn=lambda: self.mock.fetch_intraday_minute(sym),
+            ttl=8.0,
+            force_live=force_live,
+        )
+
+    def get_order_book(
+        self, symbol: str, force_live: bool = False
+    ) -> tuple[dict[str, Any], DataSourceStatus]:
+        """Fetch complete 5-level bid/ask order book + recent transaction ticks."""
+        sym = symbol.strip()
+        return self._run_with_fallback(
+            cache_key=f"orderbook:{sym}",
+            endpoint_key="orderbook",
+            providers=[
+                ("tencent", lambda: self.tencent.fetch_order_book(sym)),
+                ("tdx_direct", lambda: self.tdx_direct.fetch_order_book(sym)),
+                ("tdx", lambda: self.tdx.fetch_core_bid_ask(sym)),
+            ],
+            mock_fn=lambda: self.mock.fetch_order_book(sym),
+            ttl=5.0,
+            force_live=force_live,
+        )
+
+    def get_batch_quotes(
+        self, symbols: list[str], force_live: bool = False
+    ) -> tuple[list[dict[str, Any]], DataSourceStatus]:
+        """Fetch real-time batch quotes for watchlist rendering in a single upstream call."""
+        cleaned = list(dict.fromkeys(s.strip() for s in symbols if s and len(s.strip()) == 6 and s.strip().isdigit()))[:80]
+        if not cleaned:
+            return [], "Cached"
+        key = "batch_quotes:" + ",".join(sorted(cleaned))
+        return self._run_with_fallback(
+            cache_key=key,
+            endpoint_key="quotes",
+            providers=[
+                ("tencent", lambda: self.tencent.fetch_batch_quotes(cleaned)),
+                ("tdx_direct", lambda: self.tdx_direct.fetch_batch_quotes(cleaned)),
+            ],
+            mock_fn=lambda: self.mock.fetch_batch_quotes(cleaned),
+            ttl=6.0,
+            force_live=force_live,
+        )
+
+    def get_market_depth(
+        self, trade_date: date | None = None, force_live: bool = False
+    ) -> tuple[dict[str, Any], DataSourceStatus]:
+        """Fetch industry/concept sector rankings, consecutive-board ladder, broken & limit-down pools."""
+        td = trade_date or latest_trading_day()
+        return self._run_with_fallback(
+            cache_key=f"market_depth:{td.isoformat()}",
+            endpoint_key="depth",
+            providers=[
+                ("akshare", lambda: self.akshare.fetch_market_depth(td)),
+            ],
+            mock_fn=lambda: self.mock.fetch_market_depth(td),
+            ttl=45.0,
             force_live=force_live,
         )
 
@@ -383,6 +492,22 @@ class DataCollectorManager:
             force_live=force_live,
         )
 
+    def _resolve_prior_close(self, symbol: str, trade_date: date) -> float | None:
+        """Best-effort real prior close for accurate pre-auction gap_pct calculation."""
+        try:
+            bars, st = self.get_kline(symbol, period="daily", count=5)
+            if bars and st != "Mock":
+                if str(bars[-1].get("trade_date", ""))[:10] == trade_date.isoformat():
+                    pc = float(bars[-1].get("pre_close") or 0.0)
+                    if pc > 0:
+                        return pc
+                    if len(bars) >= 2:
+                        return float(bars[-2].get("close") or 0.0) or None
+                return float(bars[-1].get("close") or 0.0) or None
+        except Exception:
+            pass
+        return None
+
     def get_pre_auction_ticks(
         self,
         symbol: str,
@@ -398,7 +523,11 @@ class DataCollectorManager:
                 return None
             rows = db.scalars(
                 select(AuctionTick)
-                .where(AuctionTick.trade_date == td, AuctionTick.symbol == sym)
+                .where(
+                    AuctionTick.trade_date == td,
+                    AuctionTick.symbol == sym,
+                    AuctionTick.data_source != "mock",
+                )
                 .order_by(AuctionTick.tick_time.asc())
             ).all()
             if not rows:
@@ -420,12 +549,43 @@ class DataCollectorManager:
                 for r in rows
             ]
 
+        def _fetch_ak_pre_min():
+            pc = self._resolve_prior_close(sym, td)
+            return self.akshare.fetch_pre_auction_ticks(sym, td, pre_close=pc)
+
+        def _fetch_tushare_open_auction():
+            rows = self.tushare.fetch_live_open_auction(td, symbol=sym) or self.tushare.fetch_historical_open_auction(td, symbol=sym)
+            if not rows:
+                raise RuntimeError(f"Tushare auction empty for {sym}")
+            r = rows[0]
+            price = float(r.get("price") or r.get("open") or 0.0)
+            pc = float(r.get("pre_close") or self._resolve_prior_close(sym, td) or price)
+            if price <= 0:
+                raise RuntimeError(f"Tushare auction invalid price for {sym}")
+            pct = round((price / pc - 1.0) * 100.0, 2) if pc > 0 else 0.0
+            return [
+                {
+                    "trade_date": td,
+                    "symbol": sym,
+                    "tick_time": "09:25:00",
+                    "price": price,
+                    "pre_close": pc,
+                    "pct_chg": pct,
+                    "volume": float(r.get("vol") or 0.0),
+                    "amount": float(r.get("amount") or 0.0),
+                    "unmatched_volume": None,
+                    "phase": "locked_920_925",
+                    "data_source": "tushare",
+                }
+            ]
+
         return self._run_with_fallback(
             cache_key=f"auction_ticks:{sym}:{td.isoformat()}",
             endpoint_key="pre_min",
             providers=[
                 ("tdx", lambda: self.tdx.fetch_pre_auction_ticks(sym, td)),
-                ("akshare", lambda: self.akshare.fetch_pre_auction_ticks(sym, td)),
+                ("tushare", _fetch_tushare_open_auction),
+                ("akshare", _fetch_ak_pre_min),
             ],
             mock_fn=lambda: self.mock.fetch_pre_auction_ticks(sym, td),
             ttl=20.0,
@@ -475,6 +635,7 @@ class DataCollectorManager:
             providers=[
                 ("tdx", lambda: self.tdx.fetch_core_bid_ask(symbol)),
                 ("tencent", lambda: self.tencent.fetch_core_bid_ask(symbol)),
+                ("tdx_direct", lambda: self.tdx_direct.fetch_core_bid_ask(symbol)),
                 ("akshare", lambda: self.akshare.fetch_core_bid_ask(symbol)),
             ],
             mock_fn=lambda: self.mock.fetch_core_bid_ask(symbol),

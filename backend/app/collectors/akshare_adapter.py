@@ -10,8 +10,10 @@ from typing import Any
 
 from app.collectors.base import MarketDataAdapter, run_with_backoff, scoped_data_proxy
 from app.collectors.stock_directory import (
+    evaluate_limit_flags,
     infer_market,
     is_etf_symbol,
+    is_new_stock_name,
     limit_pct_for_symbol,
     price_precision_for_symbol,
 )
@@ -42,6 +44,25 @@ def _safe_float(val: Any, default: float = 0.0) -> float:
         return float(str(val).replace("%", "").replace(",", "").strip())
     except (ValueError, TypeError):
         return default
+
+
+def _count_spot_limit_boards(spot_df) -> tuple[int, int]:
+    """Count true limit-up and limit-down equities respecting ST(5%), 20%, 30% & IPO first-5-day rules."""
+    lu = 0
+    ld = 0
+    for _, row in spot_df.iterrows():
+        code = str(row.get("代码", "")).strip()
+        name = str(row.get("名称", "")).strip()
+        if not code or is_new_stock_name(name):
+            continue
+        pct = _safe_float(row.get("涨跌幅"), default=0.0)
+        lim = limit_pct_for_symbol(code, name)
+        tol = 0.15 if lim <= 5.0 else 0.25
+        if pct >= lim - tol:
+            lu += 1
+        elif pct <= -(lim - tol):
+            ld += 1
+    return lu, ld
 
 
 class AKShareAdapter(MarketDataAdapter):
@@ -105,11 +126,12 @@ class AKShareAdapter(MarketDataAdapter):
         flat_count = int((pct_col == 0).sum())
         total_amount = float(pd.to_numeric(spot_df.get("成交额"), errors="coerce").fillna(0).sum())
 
-        limit_up_count = 0
+        spot_lu, spot_ld = _count_spot_limit_boards(spot_df)
+        limit_up_count = spot_lu
         max_boards = 1
         broken_count = 0
         prev_zt_premium = 0.0
-        limit_down_count = int((pct_col <= -9.8).sum())
+        limit_down_count = spot_ld
 
         try:
             zt_df = self._call(lambda: ak.stock_zt_pool_em(date=td_str))
@@ -118,7 +140,7 @@ class AKShareAdapter(MarketDataAdapter):
                 if "连板数" in zt_df.columns:
                     max_boards = int(pd.to_numeric(zt_df["连板数"], errors="coerce").fillna(1).max())
         except Exception:
-            limit_up_count = int((pct_col >= 9.8).sum())
+            limit_up_count = spot_lu
 
         try:
             zb_df = self._call(lambda: ak.stock_zt_pool_zbgc_em(date=td_str))
@@ -195,9 +217,74 @@ class AKShareAdapter(MarketDataAdapter):
             )
         return items
 
-    def fetch_kline(self, symbol: str, period: str = "daily", count: int = 120) -> list[dict[str, Any]]:
+    def fetch_kline(
+        self,
+        symbol: str,
+        period: str = "daily",
+        count: int = 120,
+        adjust: str = "qfq",
+    ) -> list[dict[str, Any]]:
         ak = _get_ak()
         sym = symbol.strip()
+        adj_ak = adjust if adjust in {"qfq", "hfq"} else ""
+
+        if period in {"5m", "15m", "30m", "60m"}:
+            min_p = period[:-1]
+            min_fn = (
+                getattr(ak, "fund_etf_hist_min_em", None)
+                if is_etf_symbol(sym)
+                else getattr(ak, "stock_zh_a_hist_min_em", None)
+            )
+            if min_fn is None:
+                raise RuntimeError("AKShare minute K-line function unavailable")
+            df = self._call(lambda: min_fn(symbol=sym, period=min_p, adjust=adj_ak))
+            if df is None or df.empty:
+                raise RuntimeError(f"AKShare minute K-line empty for {sym} {period}")
+            prec = price_precision_for_symbol(sym)
+            bars: list[dict[str, Any]] = []
+            prev_close: float | None = None
+            for _, row in df.tail(count).iterrows():
+                dkey = str(row.get("时间", ""))[:16]
+                open_p = round(_safe_float(row.get("开盘")), prec)
+                high_p = round(_safe_float(row.get("最高")), prec)
+                low_p = round(_safe_float(row.get("最低")), prec)
+                close_p = round(_safe_float(row.get("收盘")), prec)
+                if close_p <= 0:
+                    continue
+                if prev_close is None:
+                    prev_close = open_p if open_p > 0 else close_p
+                vol = _safe_float(row.get("成交量"))
+                amt = _safe_float(row.get("成交额"))
+                pct_chg = round((close_p / prev_close - 1.0) * 100.0, 2) if prev_close > 0 else 0.0
+                bars.append(
+                    {
+                        "trade_date": dkey,
+                        "symbol": sym,
+                        "open": open_p,
+                        "high": high_p,
+                        "low": low_p,
+                        "close": close_p,
+                        "pre_close": round(prev_close, prec),
+                        "pct_chg": pct_chg,
+                        "volume": vol,
+                        "amount": amt,
+                        "turnover_rate": _safe_float(row.get("换手率")),
+                        "amplitude": round((high_p - low_p) / max(0.01, prev_close) * 100.0, 2),
+                        "adj_factor": 1.0,
+                        "hfq_open": open_p,
+                        "hfq_high": high_p,
+                        "hfq_low": low_p,
+                        "hfq_close": close_p,
+                        "is_limit_up": False,
+                        "is_limit_down": False,
+                        "is_broken_board": False,
+                        "is_one_word_board": False,
+                        "is_suspended": vol <= 0,
+                    }
+                )
+                prev_close = close_p
+            return bars
+
         end_d = today_shanghai()
         lookback_days = max(count * 2, 220) if period == "daily" else max(count * 10, 900)
         start_d = end_d - timedelta(days=lookback_days)
@@ -211,7 +298,7 @@ class AKShareAdapter(MarketDataAdapter):
 
         raw_df = self._call(
             lambda: hist_fn(
-                symbol=sym, period=period, start_date=start_str, end_date=end_str, adjust=""
+                symbol=sym, period=period, start_date=start_str, end_date=end_str, adjust=adj_ak
             )
         )
         if raw_df is None or raw_df.empty:
@@ -219,9 +306,13 @@ class AKShareAdapter(MarketDataAdapter):
 
         hfq_map: dict[str, tuple[float, float, float, float]] = {}
         try:
-            hfq_df = self._call(
-                lambda: hist_fn(
-                    symbol=sym, period=period, start_date=start_str, end_date=end_str, adjust="hfq"
+            hfq_df = (
+                raw_df
+                if adj_ak == "hfq"
+                else self._call(
+                    lambda: hist_fn(
+                        symbol=sym, period=period, start_date=start_str, end_date=end_str, adjust="hfq"
+                    )
                 )
             )
             if hfq_df is not None and not hfq_df.empty:
@@ -236,9 +327,6 @@ class AKShareAdapter(MarketDataAdapter):
         except Exception as exc:
             logger.debug("HFQ K-line fallback to raw for %s: %s", sym, exc)
 
-        limit_pct = limit_pct_for_symbol(sym)
-        prec = price_precision_for_symbol(sym)
-        max_r = limit_pct / 100.0
         bars: list[dict[str, Any]] = []
         prev_close: float | None = None
 
@@ -254,8 +342,7 @@ class AKShareAdapter(MarketDataAdapter):
 
             hfq_vals = hfq_map.get(dkey, (open_p, high_p, low_p, close_p))
             adj_factor = round(hfq_vals[3] / close_p, 6) if close_p > 0 else 1.0
-            limit_up_p = round(prev_close * (1 + max_r - 0.002), prec)
-            limit_down_p = round(prev_close * (1 - max_r + 0.002), prec)
+            lim_flags = evaluate_limit_flags(sym, open_p, high_p, low_p, close_p, prev_close)
 
             bars.append(
                 {
@@ -276,10 +363,10 @@ class AKShareAdapter(MarketDataAdapter):
                     "hfq_high": hfq_vals[1],
                     "hfq_low": hfq_vals[2],
                     "hfq_close": hfq_vals[3],
-                    "is_limit_up": close_p >= limit_up_p and prev_close > 0,
-                    "is_limit_down": close_p <= limit_down_p and prev_close > 0,
-                    "is_broken_board": high_p >= limit_up_p and close_p < limit_up_p and prev_close > 0,
-                    "is_one_word_board": open_p == high_p == low_p == close_p and close_p >= limit_up_p,
+                    "is_limit_up": lim_flags["is_limit_up"],
+                    "is_limit_down": lim_flags["is_limit_down"],
+                    "is_broken_board": lim_flags["is_broken_board"],
+                    "is_one_word_board": lim_flags["is_one_word_board"],
                     "is_suspended": _safe_float(row.get("成交量")) <= 0,
                 }
             )
@@ -315,8 +402,13 @@ class AKShareAdapter(MarketDataAdapter):
             "margin_balance_change_pct": 0.0,
         }
 
-    def fetch_pre_auction_ticks(self, symbol: str, trade_date: date) -> list[dict[str, Any]]:
-        """Fetch 9:15-9:25 pre-market auction minute bars via AKShare stock_zh_a_hist_pre_min_em."""
+    def fetch_pre_auction_ticks(
+        self, symbol: str, trade_date: date, pre_close: float | None = None
+    ) -> list[dict[str, Any]]:
+        """Fetch 9:15-9:25 pre-market auction minute bars via AKShare stock_zh_a_hist_pre_min_em.
+
+        Always prefers true prior close (`pre_close`) so 9:15 high-open/limit-up gaps are accurate.
+        """
         ak = _get_ak()
         sym = symbol.strip()
         df = self._call(
@@ -329,7 +421,7 @@ class AKShareAdapter(MarketDataAdapter):
 
         ticks: list[dict[str, Any]] = []
         first_open = _safe_float(df.iloc[0].get("开盘") or df.iloc[0].get("最新价"), 1.0)
-        pre_close = first_open
+        eff_pre_close = float(pre_close) if pre_close and pre_close > 0 else first_open
 
         for _, row in df.iterrows():
             ts_raw = str(row.get("时间", "")).strip()
@@ -339,7 +431,7 @@ class AKShareAdapter(MarketDataAdapter):
             price = _safe_float(row.get("收盘") or row.get("最新价") or row.get("开盘"))
             if price <= 0:
                 continue
-            pct_chg = round((price / pre_close - 1.0) * 100.0, 2) if pre_close > 0 else 0.0
+            pct_chg = round((price / eff_pre_close - 1.0) * 100.0, 2) if eff_pre_close > 0 else 0.0
             phase = "cancelable_915_920" if tick_time < "09:20:00" else "locked_920_925"
             ticks.append(
                 {
@@ -347,7 +439,7 @@ class AKShareAdapter(MarketDataAdapter):
                     "symbol": sym,
                     "tick_time": tick_time,
                     "price": price,
-                    "pre_close": pre_close,
+                    "pre_close": round(eff_pre_close, 4),
                     "pct_chg": pct_chg,
                     "volume": _safe_float(row.get("成交量")),
                     "amount": _safe_float(row.get("成交额")),
@@ -368,10 +460,10 @@ class AKShareAdapter(MarketDataAdapter):
         kv = {str(r["item"]): r["value"] for _, r in df.iterrows() if "item" in r and "value" in r}
         return {
             "symbol": sym,
-            "bid1": _safe_float(kv.get("buy_1")),
-            "bid1_vol": _safe_float(kv.get("buy_1_vol")),
-            "ask1": _safe_float(kv.get("sell_1")),
-            "ask1_vol": _safe_float(kv.get("sell_1_vol")),
+            "bid1": _safe_float(kv.get("buy_1") or kv.get("买一")),
+            "bid1_vol": _safe_float(kv.get("buy_1_vol") or kv.get("买一量")),
+            "ask1": _safe_float(kv.get("sell_1") or kv.get("卖一")),
+            "ask1_vol": _safe_float(kv.get("sell_1_vol") or kv.get("卖一量")),
             "data_source": "akshare_bid_ask",
         }
 
@@ -392,6 +484,25 @@ class AKShareAdapter(MarketDataAdapter):
         low_open = round(float((gaps < -0.05).sum()) / total * 100.0, 2)
         flat_open = round(max(0.0, 100.0 - high_open - low_open), 2)
 
+        auc_lu = 0
+        auc_ld = 0
+        for _, row in spot_df.loc[valid].iterrows():
+            code = str(row.get("代码", "")).strip()
+            name = str(row.get("名称", "")).strip()
+            if not code or is_new_stock_name(name):
+                continue
+            op = _safe_float(row.get("今开"))
+            pc = _safe_float(row.get("昨收"))
+            if op <= 0 or pc <= 0:
+                continue
+            gap_v = (op / pc - 1.0) * 100.0
+            lim = limit_pct_for_symbol(code, name)
+            tol = 0.15 if lim <= 5.0 else 0.25
+            if gap_v >= lim - tol:
+                auc_lu += 1
+            elif gap_v <= -(lim - tol):
+                auc_ld += 1
+
         prev_gap = 0.0
         try:
             td_str = trade_date.strftime("%Y%m%d")
@@ -404,8 +515,8 @@ class AKShareAdapter(MarketDataAdapter):
         return {
             "trade_date": trade_date,
             "prev_limit_up_avg_gap": prev_gap,
-            "auction_limit_up_count": int((gaps >= 9.8).sum()),
-            "auction_limit_down_count": int((gaps <= -9.8).sum()),
+            "auction_limit_up_count": auc_lu,
+            "auction_limit_down_count": auc_ld,
             "high_open_ratio": high_open,
             "low_open_ratio": low_open,
             "flat_open_ratio": flat_open,
@@ -463,3 +574,138 @@ class AKShareAdapter(MarketDataAdapter):
             if len(code) == 6 and code.isdigit() and name:
                 out.append({"symbol": code, "name": name, "market": infer_market(code), "industry": ""})
         return out
+
+    def fetch_market_depth(self, trade_date: date | None = None) -> dict[str, Any]:
+        """Fetch industry/concept sector rankings, consecutive-board limit-up ladder, broken & limit-down pools."""
+        ak = _get_ak()
+        td = trade_date or today_shanghai()
+        td_str = td.strftime("%Y%m%d")
+
+        industries: list[dict[str, Any]] = []
+        try:
+            ind_fn = getattr(ak, "stock_board_industry_name_em", None)
+            if ind_fn is not None:
+                df = self._call(ind_fn)
+                if df is not None and not df.empty:
+                    for _, row in df.head(20).iterrows():
+                        industries.append(
+                            {
+                                "name": str(row.get("板块名称") or ""),
+                                "pct_chg": round(_safe_float(row.get("涨跌幅")), 2),
+                                "main_net_inflow": _safe_float(row.get("主力净流入-净额")),
+                                "up_count": int(_safe_float(row.get("上涨家数"))),
+                                "down_count": int(_safe_float(row.get("下跌家数"))),
+                                "leader_symbol": str(row.get("领涨股票代码") or "").strip(),
+                                "leader_name": str(row.get("领涨股票") or "").strip(),
+                                "leader_pct_chg": round(_safe_float(row.get("领涨股票-涨跌幅")), 2),
+                            }
+                        )
+        except Exception as exc:
+            logger.debug("AKShare industry board fetch skipped: %s", exc)
+
+        concepts: list[dict[str, Any]] = []
+        try:
+            con_fn = getattr(ak, "stock_board_concept_name_em", None)
+            if con_fn is not None:
+                df = self._call(con_fn)
+                if df is not None and not df.empty:
+                    for _, row in df.head(20).iterrows():
+                        concepts.append(
+                            {
+                                "name": str(row.get("板块名称") or ""),
+                                "pct_chg": round(_safe_float(row.get("涨跌幅")), 2),
+                                "main_net_inflow": _safe_float(row.get("主力净流入-净额")),
+                                "up_count": int(_safe_float(row.get("上涨家数"))),
+                                "down_count": int(_safe_float(row.get("下跌家数"))),
+                                "leader_symbol": str(row.get("领涨股票代码") or "").strip(),
+                                "leader_name": str(row.get("领涨股票") or "").strip(),
+                                "leader_pct_chg": round(_safe_float(row.get("领涨股票-涨跌幅")), 2),
+                            }
+                        )
+        except Exception as exc:
+            logger.debug("AKShare concept board fetch skipped: %s", exc)
+
+        limit_up_ladder: list[dict[str, Any]] = []
+        try:
+            zt_df = self._call(lambda: ak.stock_zt_pool_em(date=td_str))
+            if zt_df is not None and not zt_df.empty:
+                for _, row in zt_df.iterrows():
+                    sym = str(row.get("代码") or "").strip()
+                    if not sym:
+                        continue
+                    raw_ft = str(row.get("首次封板时间") or "").strip()
+                    ft = f"{raw_ft[:2]}:{raw_ft[2:4]}:{raw_ft[4:6]}" if len(raw_ft) == 6 and raw_ft.isdigit() else raw_ft
+                    limit_up_ladder.append(
+                        {
+                            "symbol": sym,
+                            "name": str(row.get("名称") or sym).strip(),
+                            "consecutive_boards": max(1, int(_safe_float(row.get("连板数"), 1.0))),
+                            "industry": str(row.get("所属行业") or "").strip(),
+                            "first_seal_time": ft,
+                            "seal_amount": _safe_float(row.get("封板资金")),
+                            "pct_chg": round(_safe_float(row.get("涨跌幅")), 2),
+                            "turnover_rate": round(_safe_float(row.get("换手率")), 2),
+                            "amount": _safe_float(row.get("成交额")),
+                        }
+                    )
+                limit_up_ladder.sort(key=lambda x: (x["consecutive_boards"], x["seal_amount"]), reverse=True)
+        except Exception as exc:
+            logger.debug("AKShare zt pool fetch skipped: %s", exc)
+
+        broken_pool: list[dict[str, Any]] = []
+        try:
+            zb_df = self._call(lambda: ak.stock_zt_pool_zbgc_em(date=td_str))
+            if zb_df is not None and not zb_df.empty:
+                for _, row in zb_df.head(40).iterrows():
+                    sym = str(row.get("代码") or "").strip()
+                    if not sym:
+                        continue
+                    broken_pool.append(
+                        {
+                            "symbol": sym,
+                            "name": str(row.get("名称") or sym).strip(),
+                            "industry": str(row.get("所属行业") or "").strip(),
+                            "pct_chg": round(_safe_float(row.get("涨跌幅")), 2),
+                            "broken_count": max(1, int(_safe_float(row.get("炸板次数"), 1.0))),
+                            "turnover_rate": round(_safe_float(row.get("换手率")), 2),
+                            "amount": _safe_float(row.get("成交额")),
+                        }
+                    )
+        except Exception as exc:
+            logger.debug("AKShare broken pool fetch skipped: %s", exc)
+
+        limit_down_pool: list[dict[str, Any]] = []
+        try:
+            dt_fn = getattr(ak, "stock_zt_pool_dtgc_em", None)
+            if dt_fn is not None:
+                dt_df = self._call(lambda: dt_fn(date=td_str))
+                if dt_df is not None and not dt_df.empty:
+                    for _, row in dt_df.head(40).iterrows():
+                        sym = str(row.get("代码") or "").strip()
+                        if not sym:
+                            continue
+                        limit_down_pool.append(
+                            {
+                                "symbol": sym,
+                                "name": str(row.get("名称") or sym).strip(),
+                                "industry": str(row.get("所属行业") or "").strip(),
+                                "pct_chg": round(_safe_float(row.get("涨跌幅")), 2),
+                                "turnover_rate": round(_safe_float(row.get("换手率")), 2),
+                                "amount": _safe_float(row.get("成交额")),
+                            }
+                        )
+        except Exception as exc:
+            logger.debug("AKShare limit-down pool fetch skipped: %s", exc)
+
+        if not (industries or concepts or limit_up_ladder or broken_pool or limit_down_pool):
+            raise RuntimeError("AKShare market depth returned empty across all panels")
+
+        return {
+            "trade_date": td.isoformat(),
+            "industries": industries,
+            "concepts": concepts,
+            "limit_up_ladder": limit_up_ladder,
+            "broken_pool": broken_pool,
+            "limit_down_pool": limit_down_pool,
+            "data_source": "akshare",
+        }

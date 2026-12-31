@@ -299,11 +299,13 @@ def import_config_json(payload: ConfigImportPayload, db: Session = Depends(get_d
                     core_capped = True
                 else:
                     existing_core_symbols.add(sym)
+            from app.collectors.stock_directory import infer_market
+
             rows_to_upsert.append(
                 {
                     "symbol": sym,
                     "name": str(item.get("name") or sym)[:64],
-                    "market": str(item.get("market") or ("SH" if sym.startswith(("6", "9")) else "BJ" if sym.startswith(("4", "8")) else "SZ"))[:8],
+                    "market": str(item.get("market") or infer_market(sym))[:8],
                     "group_tag": str(item.get("group_tag") or "导入自选")[:64],
                     "is_auction_core": want_core,
                     "notes": str(item.get("notes") or ""),
@@ -363,4 +365,218 @@ def import_config_json(payload: ConfigImportPayload, db: Session = Depends(get_d
         "imported_notes": imported_notes,
         "core_capped_warning": core_capped,
         "preferences": saved_prefs,
+    }
+
+
+@router.post("/diagnostics")
+def run_system_diagnostics() -> dict[str, Any]:
+    """Run safe, bounded connectivity & latency diagnostics across DB, market feeds, TDX, LLM & webhooks."""
+    import time
+
+    from app.collectors.manager import collector_manager
+    from app.db.session import check_db_connection
+    from app.engines.alert_engine import configured_webhook_channels
+    from app.runtime_state import runtime_state
+
+    settings = get_settings()
+    checks: list[dict[str, Any]] = []
+
+    # 1. Database & persistence check
+    t0 = time.perf_counter()
+    db_ok, db_detail = check_db_connection()
+    db_ms = round((time.perf_counter() - t0) * 1000.0, 1)
+    is_ephemeral = settings.is_ephemeral_db
+    db_warn = settings.app_env == "production" and is_ephemeral
+    checks.append(
+        {
+            "key": "database",
+            "label": f"数据库 ({settings.db_dialect})",
+            "status": "warn" if (db_ok and db_warn) else ("ok" if db_ok else "error"),
+            "latency_ms": db_ms,
+            "detail": (
+                "生产环境当前使用本地临时 SQLite，容器重启后数据会丢失，请尽快配置外部 PostgreSQL (Supabase/Neon)。"
+                if db_warn
+                else f"连通正常 ({'持久化外置库' if not is_ephemeral else '本地 SQLite'})"
+                if db_ok
+                else f"连接失败: {db_detail}"
+            ),
+        }
+    )
+
+    # 2. Tencent / Sina fast quote probe
+    if settings.data_mode == "mock":
+        checks.append(
+            {
+                "key": "tencent",
+                "label": "腾讯/新浪极速行情",
+                "status": "ok",
+                "latency_ms": 0.0,
+                "detail": "当前运行于 DATA_MODE=mock 离线模拟模式（已跳过公网探测）",
+            }
+        )
+    else:
+        t0 = time.perf_counter()
+        try:
+            book = collector_manager.tencent.fetch_order_book("600519")
+            ms = round((time.perf_counter() - t0) * 1000.0, 1)
+            ok = bool(book and float(book.get("price") or 0) > 0)
+            checks.append(
+                {
+                    "key": "tencent",
+                    "label": "腾讯/新浪极速行情",
+                    "status": "ok" if ok else "warn",
+                    "latency_ms": ms,
+                    "detail": (
+                        f"连通正常（600519 现价 {book['price']}，含五档盘口与逐笔）"
+                        if ok
+                        else "接口响应为空，已自动启用降级链"
+                    ),
+                }
+            )
+        except Exception as exc:
+            ms = round((time.perf_counter() - t0) * 1000.0, 1)
+            checks.append(
+                {
+                    "key": "tencent",
+                    "label": "腾讯/新浪极速行情",
+                    "status": "warn",
+                    "latency_ms": ms,
+                    "detail": f"探测超时或受限：{str(exc)[:100]}",
+                }
+            )
+
+    # 3. Built-in TDX TCP 7709 probe
+    if not settings.tdx_direct_enabled:
+        checks.append(
+            {
+                "key": "tdx_direct",
+                "label": "内置通达信 TCP 直连 (7709)",
+                "status": "disabled",
+                "latency_ms": None,
+                "detail": "已通过 TDX_DIRECT_ENABLED=false 禁用",
+            }
+        )
+    elif settings.data_mode == "mock":
+        checks.append(
+            {
+                "key": "tdx_direct",
+                "label": "内置通达信 TCP 直连 (7709)",
+                "status": "ok",
+                "latency_ms": 0.0,
+                "detail": "已启用内置零依赖 TDX TCP 协议（Mock 模式下跳过外网测速）",
+            }
+        )
+    else:
+        t0 = time.perf_counter()
+        try:
+            best = collector_manager.tdx_direct.ping_best_host()
+            ms = round((time.perf_counter() - t0) * 1000.0, 1)
+            if best:
+                host, port = best
+                checks.append(
+                    {
+                        "key": "tdx_direct",
+                        "label": "内置通达信 TCP 直连 (7709)",
+                        "status": "ok",
+                        "latency_ms": ms,
+                        "detail": f"优选券商行情主站 {host}:{port} 握手成功",
+                    }
+                )
+            else:
+                checks.append(
+                    {
+                        "key": "tdx_direct",
+                        "label": "内置通达信 TCP 直连 (7709)",
+                        "status": "warn",
+                        "latency_ms": ms,
+                        "detail": "未能连通公网券商 7709 节点（海外机房或防火墙可能限制 TCP 7709，已自动回退腾讯/AKShare）",
+                    }
+                )
+        except Exception as exc:
+            ms = round((time.perf_counter() - t0) * 1000.0, 1)
+            checks.append(
+                {
+                    "key": "tdx_direct",
+                    "label": "内置通达信 TCP 直连 (7709)",
+                    "status": "warn",
+                    "latency_ms": ms,
+                    "detail": f"测速异常：{str(exc)[:100]}",
+                }
+            )
+
+    # 4. External TDX Gateway / Local vipdoc & Tushare
+    checks.append(
+        {
+            "key": "tdx_external",
+            "label": "通达信桥接网关 / 本地目录",
+            "status": "ok" if (settings.tdx_gateway_url.strip() or settings.tdx_data_dir.strip()) else "disabled",
+            "latency_ms": None,
+            "detail": (
+                f"模式: {settings.tdx_mode}"
+                if (settings.tdx_gateway_url.strip() or settings.tdx_data_dir.strip())
+                else "未配置外部 TDX_GATEWAY_URL / TDX_DATA_DIR（使用内置 TDX TCP 与免费公网源）"
+            ),
+        }
+    )
+    checks.append(
+        {
+            "key": "tushare",
+            "label": "Tushare Pro 扩展源",
+            "status": "ok" if settings.tushare_token.strip() else "disabled",
+            "latency_ms": None,
+            "detail": "已配置 TUSHARE_TOKEN（支持早盘竞价补齐）" if settings.tushare_token.strip() else "未配置（可选）",
+        }
+    )
+
+    # 5. LLM Dual-Model Config (never leak API key)
+    checks.append(
+        {
+            "key": "llm",
+            "label": "AI 双模型引擎",
+            "status": "ok" if settings.llm_configured else "warn",
+            "latency_ms": None,
+            "detail": (
+                f"已就绪 · 快讯:{settings.llm_fast_model} / 推演:{settings.llm_reasoning_model} "
+                f"({'走 LLM_PROXY' if settings.llm_proxy_url.strip() else '直连'})"
+                if settings.llm_configured
+                else "未配置 LLM_API_KEY，当前使用本地规则引擎降级推演"
+            ),
+        }
+    )
+
+    # 6. Webhooks & Cloud Cron
+    wh = configured_webhook_channels()
+    enabled_wh = [k for k, v in wh.items() if v]
+    checks.append(
+        {
+            "key": "webhooks",
+            "label": "盘中告警 Webhook 通道",
+            "status": "ok" if enabled_wh else "disabled",
+            "latency_ms": None,
+            "detail": (
+                f"已启用外部通道: {', '.join(enabled_wh)} + Web 实时弹窗"
+                if enabled_wh
+                else "仅启用 Web 浏览器弹窗/提示音（可在环境变量配置企微/飞书/TG Webhook）"
+            ),
+        }
+    )
+    checks.append(
+        {
+            "key": "security",
+            "label": "访问门禁与云端 Cron 鉴权",
+            "status": "ok" if settings.auth_enabled else "warn",
+            "latency_ms": None,
+            "detail": (
+                f"密码门禁: {'已开启' if settings.auth_enabled else '未开启(公网建议配置 APP_ACCESS_PASSWORD)'} | "
+                f"Cron 密钥: {'已配置' if settings.cron_secret.strip() else '未配置'}"
+            ),
+        }
+    )
+
+    return {
+        "checked_at": now_shanghai().isoformat(),
+        "data_mode": settings.data_mode,
+        "persistence_warning": db_warn,
+        "checks": checks,
+        "endpoint_statuses": runtime_state.endpoint_statuses,
     }

@@ -164,6 +164,17 @@ def infer_market(symbol: str) -> str:
     return "SZ"
 
 
+def is_new_stock_name(name: str = "") -> bool:
+    """Return True if stock name indicates IPO first-5-day no-price-limit prefix (N/C)."""
+    cleaned = (name or "").strip().upper()
+    if len(cleaned) >= 2 and cleaned[0] in ("N", "C") and not cleaned.startswith(("ST", "*ST")):
+        # Avoid matching ordinary English tickers; A-share N/C prefix is followed by Chinese/letter name
+        second = cleaned[1]
+        if ord(second) > 127 or second in ("*",):
+            return True
+    return False
+
+
 def limit_pct_for_symbol(symbol: str, name: str = "") -> float:
     """Return daily price limit percentage (5, 10, 20, or 30) for an A-share equity or ETF."""
     upper_name = (name or "").upper()
@@ -177,6 +188,58 @@ def limit_pct_for_symbol(symbol: str, name: str = "") -> float:
     if s.startswith(("4", "8", "92")):
         return 30.0
     return 10.0
+
+
+def compute_limit_prices(
+    symbol: str,
+    pre_close: float,
+    name: str = "",
+    is_new_stock: bool = False,
+) -> tuple[float | None, float | None]:
+    """Compute exact exchange limit-up and limit-down prices rounded to symbol tick precision.
+
+    Returns `(None, None)` for IPO first-5-day unlimited stocks or invalid pre_close.
+    """
+    if pre_close <= 0 or is_new_stock or is_new_stock_name(name):
+        return None, None
+    prec = price_precision_for_symbol(symbol)
+    limit_pct = limit_pct_for_symbol(symbol, name)
+    up_price = round(pre_close * (1.0 + limit_pct / 100.0), prec)
+    down_price = round(pre_close * (1.0 - limit_pct / 100.0), prec)
+    return up_price, down_price
+
+
+def evaluate_limit_flags(
+    symbol: str,
+    open_p: float,
+    high_p: float,
+    low_p: float,
+    close_p: float,
+    pre_close: float,
+    name: str = "",
+    is_new_stock: bool = False,
+) -> dict[str, bool]:
+    """Evaluate limit-up, limit-down, broken-board, and one-word-board flags accurately."""
+    up_price, down_price = compute_limit_prices(symbol, pre_close, name=name, is_new_stock=is_new_stock)
+    if up_price is None or down_price is None:
+        return {
+            "is_limit_up": False,
+            "is_limit_down": False,
+            "is_broken_board": False,
+            "is_one_word_board": False,
+        }
+    prec = price_precision_for_symbol(symbol)
+    eps = 0.0005 if prec == 3 else 0.005
+    is_lu = close_p >= up_price - eps
+    is_ld = close_p <= down_price + eps
+    is_broken = (high_p >= up_price - eps) and (not is_lu)
+    is_one_word = is_lu and abs(open_p - close_p) <= eps and abs(high_p - low_p) <= eps
+    return {
+        "is_limit_up": is_lu,
+        "is_limit_down": is_ld,
+        "is_broken_board": is_broken,
+        "is_one_word_board": is_one_word,
+    }
 
 
 def enrich_stock_info(info: dict) -> dict:

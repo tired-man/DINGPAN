@@ -462,6 +462,64 @@ def make_handler(store: TdxLocalAndLiveStore, token: str):
                 if path == "/api/tdx/blocks":
                     self._send_json(HTTPStatus.OK, {"blocks": store.list_blk_watchlists()})
                     return
+                if path == "/api/tdx/quotes":
+                    raw_syms = (qs.get("symbols", [""])[0] or "").split(",")
+                    items = []
+                    for s in raw_syms[:60]:
+                        sc = s.strip()
+                        if len(sc) == 6 and sc.isdigit():
+                            try:
+                                items.append(store.get_quote(sc))
+                            except Exception:
+                                continue
+                    self._send_json(HTTPStatus.OK, {"items": items})
+                    return
+                if path.startswith("/api/tdx/minute/"):
+                    sym = path.rsplit("/", 1)[-1].strip()
+                    q = store.get_quote(sym)
+                    self._send_json(
+                        HTTPStatus.OK,
+                        {
+                            "symbol": sym,
+                            "pre_close": q.get("pre_close", q["price"]),
+                            "points": [
+                                {
+                                    "time": datetime.now().strftime("%H:%M"),
+                                    "price": q["price"],
+                                    "avg_price": q["price"],
+                                    "volume": q.get("volume", 0.0),
+                                    "amount": q.get("amount", 0.0),
+                                    "pct_chg": q.get("pct_chg", 0.0),
+                                }
+                            ],
+                            "quote": q,
+                            "data_source": q.get("data_source", "tdx_bridge"),
+                        },
+                    )
+                    return
+                if path.startswith("/api/tdx/auction/ticks/"):
+                    sym = path.rsplit("/", 1)[-1].strip()
+                    q = store.get_quote(sym)
+                    pre_c = float(q.get("pre_close") or q["price"] or 1.0)
+                    p = float(q["price"])
+                    self._send_json(
+                        HTTPStatus.OK,
+                        {
+                            "ticks": [
+                                {
+                                    "tick_time": "09:25:00",
+                                    "price": p,
+                                    "pre_close": pre_c,
+                                    "pct_chg": round((p / pre_c - 1.0) * 100.0, 2) if pre_c > 0 else 0.0,
+                                    "volume": float(q.get("volume") or 0.0),
+                                    "amount": float(q.get("amount") or 0.0),
+                                    "phase": "locked_920_925",
+                                    "data_source": "tdx_bridge",
+                                }
+                            ]
+                        },
+                    )
+                    return
                 if path.startswith("/api/tdx/quote/"):
                     sym = path.rsplit("/", 1)[-1].strip()
                     self._send_json(HTTPStatus.OK, store.get_quote(sym))

@@ -154,6 +154,8 @@ def classify_closing_auction(
     close_price_1500: float,
     pre_close: float | None = None,
     limit_pct: float = 10.0,
+    symbol: str | None = None,
+    name: str = "",
 ) -> dict[str, Any]:
     """Compute 14:57-15:00 closing auction deviation and anomaly type."""
     if price_1457 <= 0 or close_price_1500 <= 0:
@@ -163,11 +165,20 @@ def classify_closing_auction(
     anomaly = "平稳收盘"
 
     if pre_close and pre_close > 0:
-        limit_up_p = round(pre_close * (1.0 + limit_pct / 100.0 - 0.002), 2)
-        if price_1457 < limit_up_p <= close_price_1500:
-            anomaly = "尾盘偷袭封板"
-        elif price_1457 >= limit_up_p > close_price_1500:
-            anomaly = "尾盘炸板砸盘"
+        from app.collectors.stock_directory import compute_limit_prices, price_precision_for_symbol
+
+        if symbol:
+            limit_up_p, _ = compute_limit_prices(symbol, pre_close, name=name)
+            prec = price_precision_for_symbol(symbol)
+        else:
+            prec = 2
+            limit_up_p = round(pre_close * (1.0 + limit_pct / 100.0), prec)
+        eps = 0.0005 if prec == 3 else 0.005
+        if limit_up_p is not None:
+            if price_1457 < limit_up_p - eps and close_price_1500 >= limit_up_p - eps:
+                anomaly = "尾盘偷袭封板"
+            elif price_1457 >= limit_up_p - eps and close_price_1500 < limit_up_p - eps:
+                anomaly = "尾盘炸板砸盘"
 
     if anomaly == "平稳收盘":
         if dev >= 0.8:

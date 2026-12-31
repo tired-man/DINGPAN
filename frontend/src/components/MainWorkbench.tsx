@@ -10,13 +10,18 @@ import {
 } from "lucide-react";
 import { KLineChart } from "@/components/KLineChart";
 import { StrategyPanel } from "@/components/StrategyPanel";
-import { getMarketPalette } from "@/lib/colors";
+import { changeTextClass, formatAmountCN, formatPct, getMarketPalette } from "@/lib/colors";
 import type {
+  AdjustMode,
   AnalysisResult,
+  ChartPeriod,
   ColorSchemeMode,
   DimensionWeights,
   KLineResponse,
+  MinuteResponse,
   NewsItem,
+  OrderBookData,
+  OrderBookResponse,
   ReviewNote,
   StrategyPreset,
   StrategyProfileKey,
@@ -27,14 +32,22 @@ interface MainWorkbenchProps {
   selectedSymbol: string;
   onSelectSymbol: (sym: string) => void;
   watchlist: WatchlistResponse | null;
+  quotesMap: Record<string, OrderBookData>;
   news: NewsItem[];
   newsMinImpact: number;
   newsWatchlistOnly: boolean;
   onNewsFilterChange: (minImpact: number, watchlistOnly: boolean) => void;
   klineData: KLineResponse | null;
+  minuteData: MinuteResponse | null;
+  orderBook: OrderBookResponse | null;
   klineLoading: boolean;
-  klinePeriod: "daily" | "weekly" | "monthly";
-  onKlinePeriodChange: (p: "daily" | "weekly" | "monthly") => void;
+  minuteLoading: boolean;
+  klinePeriod: ChartPeriod;
+  adjustMode: AdjustMode;
+  autoRefresh: boolean;
+  onKlinePeriodChange: (p: ChartPeriod) => void;
+  onAdjustModeChange: (a: AdjustMode) => void;
+  onToggleAutoRefresh: () => void;
   analysis: AnalysisResult | null;
   analyzing: boolean;
   activeStrategy: StrategyProfileKey;
@@ -50,20 +63,31 @@ interface MainWorkbenchProps {
   onRunAnalysis: (overrideProfile?: StrategyProfileKey, overrideWeights?: DimensionWeights) => void;
   onSaveCustomWeights: (weights: DimensionWeights) => void;
   onCreateNote: (title: string, content: string) => Promise<void>;
+  onOpenAlertForSymbol?: () => void;
 }
+
+type WatchlistSortKey = "default" | "pct_desc" | "pct_asc" | "amount_desc";
 
 export function MainWorkbench({
   selectedSymbol,
   onSelectSymbol,
   watchlist,
+  quotesMap,
   news,
   newsMinImpact,
   newsWatchlistOnly,
   onNewsFilterChange,
   klineData,
+  minuteData,
+  orderBook,
   klineLoading,
+  minuteLoading,
   klinePeriod,
+  adjustMode,
+  autoRefresh,
   onKlinePeriodChange,
+  onAdjustModeChange,
+  onToggleAutoRefresh,
   analysis,
   analyzing,
   activeStrategy,
@@ -79,17 +103,28 @@ export function MainWorkbench({
   onRunAnalysis,
   onSaveCustomWeights,
   onCreateNote,
+  onOpenAlertForSymbol,
 }: MainWorkbenchProps) {
   const [groupFilter, setGroupFilter] = useState<string>("ALL");
+  const [sortBy, setSortBy] = useState<WatchlistSortKey>("default");
   const palette = getMarketPalette(colorScheme);
 
   const wlItems = watchlist?.items || [];
-  const filteredWl =
+  const filteredWl = (
     groupFilter === "ALL"
       ? wlItems
       : groupFilter === "CORE"
       ? wlItems.filter((w) => w.is_auction_core)
-      : wlItems.filter((w) => w.group_tag === groupFilter);
+      : wlItems.filter((w) => w.group_tag === groupFilter)
+  ).slice();
+
+  if (sortBy === "pct_desc") {
+    filteredWl.sort((a, b) => (quotesMap[b.symbol]?.pct_chg ?? -999) - (quotesMap[a.symbol]?.pct_chg ?? -999));
+  } else if (sortBy === "pct_asc") {
+    filteredWl.sort((a, b) => (quotesMap[a.symbol]?.pct_chg ?? 999) - (quotesMap[b.symbol]?.pct_chg ?? 999));
+  } else if (sortBy === "amount_desc") {
+    filteredWl.sort((a, b) => (quotesMap[b.symbol]?.amount ?? -1) - (quotesMap[a.symbol]?.amount ?? -1));
+  }
 
   const currentWlItem = wlItems.find((w) => w.symbol === selectedSymbol);
 
@@ -102,7 +137,7 @@ export function MainWorkbench({
           <div className="panel-header px-3 py-2 flex items-center justify-between gap-2">
             <div className="flex items-center gap-1.5">
               <Star className="w-3.5 h-3.5 text-amber-400 fill-amber-400" />
-              <h2 className="text-xs font-semibold text-slate-100">自选监控池</h2>
+              <h2 className="text-xs font-semibold text-slate-100">自选实时盯盘</h2>
               <span className="text-[10px] font-mono text-terminal-muted">
                 核心 {watchlist?.core_count ?? 0}/{watchlist?.max_core_count ?? 20}
               </span>
@@ -118,44 +153,57 @@ export function MainWorkbench({
             </button>
           </div>
 
-          {/* Group filter chips */}
+          {/* Group filter chips + sort selector */}
           {wlItems.length > 0 && (
-            <div className="px-2.5 py-1.5 border-b border-[#18212d] flex items-center gap-1 overflow-x-auto text-[11px]">
-              <button
-                type="button"
-                onClick={() => setGroupFilter("ALL")}
-                className={`px-2 py-0.5 rounded shrink-0 ${
-                  groupFilter === "ALL" ? "bg-sky-500/20 text-sky-300" : "text-slate-400 hover:text-slate-200"
-                }`}
-              >
-                全部({wlItems.length})
-              </button>
-              <button
-                type="button"
-                onClick={() => setGroupFilter("CORE")}
-                className={`px-2 py-0.5 rounded shrink-0 ${
-                  groupFilter === "CORE" ? "bg-amber-500/20 text-amber-300" : "text-slate-400 hover:text-slate-200"
-                }`}
-              >
-                ★ 核心({watchlist?.core_count ?? 0})
-              </button>
-              {(watchlist?.groups || []).map((g) => (
+            <div className="px-2.5 py-1.5 border-b border-[#18212d] flex items-center justify-between gap-1.5 text-[11px]">
+              <div className="flex items-center gap-1 overflow-x-auto">
                 <button
-                  key={g}
                   type="button"
-                  onClick={() => setGroupFilter(g)}
-                  className={`px-2 py-0.5 rounded shrink-0 ${
-                    groupFilter === g ? "bg-sky-500/20 text-sky-300" : "text-slate-400 hover:text-slate-200"
+                  onClick={() => setGroupFilter("ALL")}
+                  className={`px-1.5 py-0.5 rounded shrink-0 ${
+                    groupFilter === "ALL" ? "bg-sky-500/20 text-sky-300" : "text-slate-400 hover:text-slate-200"
                   }`}
                 >
-                  {g}
+                  全部({wlItems.length})
                 </button>
-              ))}
+                <button
+                  type="button"
+                  onClick={() => setGroupFilter("CORE")}
+                  className={`px-1.5 py-0.5 rounded shrink-0 ${
+                    groupFilter === "CORE" ? "bg-amber-500/20 text-amber-300" : "text-slate-400 hover:text-slate-200"
+                  }`}
+                >
+                  ★核心
+                </button>
+                {(watchlist?.groups || []).map((g) => (
+                  <button
+                    key={g}
+                    type="button"
+                    onClick={() => setGroupFilter(g)}
+                    className={`px-1.5 py-0.5 rounded shrink-0 ${
+                      groupFilter === g ? "bg-sky-500/20 text-sky-300" : "text-slate-400 hover:text-slate-200"
+                    }`}
+                  >
+                    {g}
+                  </button>
+                ))}
+              </div>
+              <select
+                aria-label="自选排序"
+                value={sortBy}
+                onChange={(e) => setSortBy(e.target.value as WatchlistSortKey)}
+                className="bg-terminal-bg border border-terminal-border rounded px-1 py-0.5 text-[10px] text-slate-300 shrink-0"
+              >
+                <option value="default">默认</option>
+                <option value="pct_desc">涨幅↓</option>
+                <option value="pct_asc">跌幅↑</option>
+                <option value="amount_desc">成交额↓</option>
+              </select>
             </div>
           )}
 
-          {/* Watchlist rows */}
-          <div className="max-h-64 overflow-y-auto divide-y divide-[#18212d]">
+          {/* Watchlist rows with real-time quotes */}
+          <div className="max-h-72 overflow-y-auto divide-y divide-[#18212d] tabular-nums">
             {filteredWl.length === 0 ? (
               <div className="p-4 text-center space-y-2.5">
                 <p className="text-xs text-terminal-muted">当前自选池为空</p>
@@ -174,36 +222,61 @@ export function MainWorkbench({
                     onClick={onOpenWatchlistSync}
                     className="w-full py-1.5 rounded bg-terminal-bg hover:bg-terminal-hover border border-terminal-border text-slate-300 text-xs"
                   >
-                    从同花顺文件 / 剪贴板导入
+                    从同花顺/通达信文件导入
                   </button>
                 </div>
               </div>
             ) : (
               filteredWl.map((item) => {
                 const active = item.symbol === selectedSymbol;
+                const q = quotesMap[item.symbol];
+                const isEtf = /^(50|51|56|58|15|16)/.test(item.symbol);
+                const pPrec = isEtf ? 3 : 2;
                 return (
                   <div
                     key={item.symbol}
-                    className={`px-3 py-2 flex items-center justify-between gap-1.5 transition cursor-pointer ${
+                    className={`px-2.5 py-2 flex items-center justify-between gap-1.5 transition cursor-pointer ${
                       active ? "bg-sky-500/15" : "hover:bg-terminal-hover/60"
                     }`}
                     onClick={() => onSelectSymbol(item.symbol)}
                   >
-                    <div className="min-w-0">
+                    <div className="min-w-0 flex-1">
                       <div className="flex items-center gap-1.5">
                         <span className="text-xs font-medium text-slate-100 truncate">
                           {item.name}
                         </span>
-                        <span className="font-mono text-[11px] text-sky-400">
+                        <span className="font-mono text-[10px] text-sky-400">
                           {item.symbol}
                         </span>
                       </div>
                       <div className="text-[10px] text-terminal-muted truncate">
                         {item.group_tag}
-                        {item.notes ? ` · ${item.notes}` : ""}
+                        {q && q.amount > 0 ? ` · ${formatAmountCN(q.amount)}` : ""}
+                        {q && q.turnover_rate > 0 ? ` · 换${q.turnover_rate.toFixed(1)}%` : ""}
                       </div>
                     </div>
-                    <div className="flex items-center gap-1 shrink-0" onClick={(e) => e.stopPropagation()}>
+
+                    {/* Live Price & Pct */}
+                    {q && q.price > 0 && (
+                      <div className="text-right font-mono shrink-0 pr-1">
+                        <div className={`text-xs font-semibold ${changeTextClass(q.pct_chg, colorScheme)}`}>
+                          {q.price.toFixed(pPrec)}
+                        </div>
+                        <div
+                          className={`text-[10px] px-1 rounded ${
+                            q.pct_chg > 0
+                              ? `${palette.upBg} ${palette.upText}`
+                              : q.pct_chg < 0
+                              ? `${palette.downBg} ${palette.downText}`
+                              : "bg-slate-800 text-slate-400"
+                          }`}
+                        >
+                          {formatPct(q.pct_chg)}
+                        </div>
+                      </div>
+                    )}
+
+                    <div className="flex items-center gap-0.5 shrink-0" onClick={(e) => e.stopPropagation()}>
                       <button
                         type="button"
                         onClick={() => onToggleCore(item.symbol, !item.is_auction_core)}
@@ -326,13 +399,20 @@ export function MainWorkbench({
         </section>
       </div>
 
-      {/* Center Column: Interactive TradingView K-Line + Technicals */}
+      {/* Center Column: Interactive Intraday + K-Line + 5-Level Order Book */}
       <div className="lg:col-span-6">
         <KLineChart
           data={klineData}
+          minuteData={minuteData}
+          orderBook={orderBook}
           loading={klineLoading}
+          minuteLoading={minuteLoading}
           period={klinePeriod}
+          adjust={adjustMode}
+          autoRefresh={autoRefresh}
           onPeriodChange={onKlinePeriodChange}
+          onAdjustChange={onAdjustModeChange}
+          onToggleAutoRefresh={onToggleAutoRefresh}
           colorScheme={colorScheme}
           inWatchlist={Boolean(currentWlItem)}
           isAuctionCore={Boolean(currentWlItem?.is_auction_core)}
@@ -340,6 +420,7 @@ export function MainWorkbench({
           onToggleAuctionCore={() =>
             currentWlItem && onToggleCore(selectedSymbol, !currentWlItem.is_auction_core)
           }
+          onOpenAlertForSymbol={onOpenAlertForSymbol}
         />
       </div>
 

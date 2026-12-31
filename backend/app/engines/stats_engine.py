@@ -78,7 +78,11 @@ def _compute_metrics_from_samples(
     samples: list[dict[str, Any]],
     fee_rate: float,
 ) -> dict[str, Any]:
-    """Core quantitative performance metrics over settled trade samples."""
+    """Core quantitative performance metrics over settled trade samples.
+
+    Equal-weight portfolio NAV aggregates multiple signals triggered on the same `trade_date`
+    into a single equal-weighted daily return (never compounding same-day signals serially).
+    """
     fee_pct = float(fee_rate) * 100.0  # e.g. 0.0012 -> 0.12 (%)
     n = len(samples)
     if n == 0:
@@ -106,10 +110,9 @@ def _compute_metrics_from_samples(
     max_lose_streak = 0
     cur_lose_streak = 0
 
-    nav = 1.0
-    peak_nav = 1.0
-    max_dd = 0.0
-    equity_curve: list[dict[str, Any]] = []
+    # Group net returns by trade_date for true equal-weight daily portfolio NAV
+    by_day: dict[str, list[dict[str, Any]]] = {}
+    day_order: list[str] = []
 
     for s in samples:
         g_ret = float(s["gross_ret_pct"])
@@ -127,21 +130,41 @@ def _compute_metrics_from_samples(
             if cur_lose_streak > max_lose_streak:
                 max_lose_streak = cur_lose_streak
 
-        nav = max(0.0001, nav * (1.0 + n_ret / 100.0))
+        td_key = str(s["trade_date"])
+        if td_key not in by_day:
+            by_day[td_key] = []
+            day_order.append(td_key)
+        by_day[td_key].append({**s, "_g_ret": g_ret, "_n_ret": n_ret})
+
+    day_order.sort()
+    nav = 1.0
+    peak_nav = 1.0
+    max_dd = 0.0
+    equity_curve: list[dict[str, Any]] = []
+
+    for td_key in day_order:
+        day_items = by_day[td_key]
+        k = len(day_items)
+        avg_g = sum(x["_g_ret"] for x in day_items) / k
+        avg_n = sum(x["_n_ret"] for x in day_items) / k
+
+        nav = max(0.0001, nav * (1.0 + avg_n / 100.0))
         if nav > peak_nav:
             peak_nav = nav
         dd_pct = (nav / peak_nav - 1.0) * 100.0  # <= 0.0
         if abs(dd_pct) > max_dd:
             max_dd = abs(dd_pct)
 
+        rep = day_items[0]
         equity_curve.append(
             {
-                "trade_date": s["trade_date"],
-                "symbol": s["symbol"],
-                "name": s["name"],
-                "strategy_profile": s["strategy_profile"],
-                "gross_ret_pct": round(g_ret, 3),
-                "net_ret_pct": round(n_ret, 3),
+                "trade_date": td_key,
+                "symbol": rep["symbol"] if k == 1 else f"{k}只等权",
+                "name": rep["name"] if k == 1 else f"当日等权组合({k}笔)",
+                "signal_count": k,
+                "strategy_profile": rep["strategy_profile"] if k == 1 else "multi",
+                "gross_ret_pct": round(avg_g, 3),
+                "net_ret_pct": round(avg_n, 3),
                 "nav": round(nav, 4),
                 "cum_return_pct": round((nav - 1.0) * 100.0, 2),
                 "drawdown_pct": round(dd_pct, 2),
@@ -171,6 +194,7 @@ def _compute_metrics_from_samples(
 
     return {
         "sample_count": n,
+        "trading_days": len(day_order),
         "low_sample_warning": n < 30,
         "gross_win_rate": gross_win_rate,
         "net_win_rate": net_win_rate,
@@ -221,6 +245,39 @@ def _aggregate_breakdown(
     return out
 
 
+def _resolve_basis_return(metric: DailyStockMetric, effective_horizon: str, entry_basis: str) -> float | None:
+    """Compute exact gross percentage return honoring both `return_horizon` and `entry_basis`."""
+    if entry_basis == "t1_open":
+        if effective_horizon in ("t1_open", "t1_close", "t1_intraday"):
+            return metric.ret_t1_intraday
+        if effective_horizon == "t3_close":
+            if metric.ret_t3_close is None or metric.ret_t1_open is None:
+                return None
+            denom = 1.0 + metric.ret_t1_open / 100.0
+            if denom <= 0:
+                return None
+            return round(((1.0 + metric.ret_t3_close / 100.0) / denom - 1.0) * 100.0, 4)
+        if effective_horizon == "t5_close":
+            if metric.ret_t5_close is None or metric.ret_t1_open is None:
+                return None
+            denom = 1.0 + metric.ret_t1_open / 100.0
+            if denom <= 0:
+                return None
+            return round(((1.0 + metric.ret_t5_close / 100.0) / denom - 1.0) * 100.0, 4)
+    col_name = HORIZON_COLUMN_MAP.get(effective_horizon, "ret_t1_close")
+    return getattr(metric, col_name, None)
+
+
+def _is_mock_signal(sig: StrategySignal) -> bool:
+    try:
+        import json
+
+        snap = json.loads(sig.metrics_snapshot_json or "{}")
+        return str(snap.get("data_status", "")).lower() == "mock"
+    except Exception:
+        return False
+
+
 def compute_strategy_stats_summary(
     db: Session,
     return_horizon: str = "t1_close",
@@ -231,10 +288,19 @@ def compute_strategy_stats_summary(
     signal_direction: str | None = None,
     start_date: date | None = None,
     end_date: date | None = None,
+    include_neutral: bool = False,
 ) -> dict[str, Any]:
-    """Compute complete KPI summary, equity/drawdown curve, and multi-dimensional breakdowns."""
-    col_name = HORIZON_COLUMN_MAP.get(return_horizon, "ret_t1_close")
+    """Compute complete KPI summary, daily equal-weight equity/drawdown curve, and multi-dimensional breakdowns.
+
+    Directional rigor:
+    - `bullish` signals evaluate `+ret` (long gain).
+    - `bearish` signals evaluate `-ret` (avoidance / short direction accuracy).
+    - `neutral` signals are excluded from directional win-rate unless explicitly filtered or `include_neutral=True`.
+    """
+    from app.config import get_settings
+
     effective_horizon = return_horizon if return_horizon in HORIZON_COLUMN_MAP else "t1_close"
+    allow_mock = get_settings().data_mode == "mock"
 
     stmt = (
         select(StrategySignal, DailyStockMetric)
@@ -261,20 +327,34 @@ def compute_strategy_stats_summary(
     settled_samples: list[dict[str, Any]] = []
     pending_count = 0
     excluded_untradeable_count = 0
+    excluded_neutral_count = 0
+    excluded_mock_count = 0
 
     for sig, metric in joined_rows:
+        if not allow_mock and _is_mock_signal(sig):
+            excluded_mock_count += 1
+            continue
+
+        if sig.signal_direction == "neutral" and signal_direction != "neutral" and not include_neutral:
+            excluded_neutral_count += 1
+            continue
+
         if metric is None:
             pending_count += 1
             continue
-        raw_ret = getattr(metric, col_name, None)
+        raw_ret = _resolve_basis_return(metric, effective_horizon, sig.entry_basis or "t_close")
         if raw_ret is None:
             pending_count += 1
             continue
 
+        # Untradeable check: T day one-word board or T+1 open limit-up
         is_untradeable = bool(metric.is_one_word_board) or bool(metric.t1_open_untradeable)
         if exclude_untradeable and is_untradeable:
             excluded_untradeable_count += 1
             continue
+
+        # Directional return: bearish signal succeeds when price drops (-raw_ret)
+        dir_ret = -float(raw_ret) if sig.signal_direction == "bearish" else float(raw_ret)
 
         settled_samples.append(
             {
@@ -285,8 +365,10 @@ def compute_strategy_stats_summary(
                 "strategy_profile": sig.strategy_profile,
                 "signal_source": sig.signal_source,
                 "signal_direction": sig.signal_direction,
+                "entry_basis": sig.entry_basis or "t_close",
                 "overall_score": sig.overall_score,
-                "gross_ret_pct": float(raw_ret),
+                "gross_ret_pct": dir_ret,
+                "raw_ret_pct": float(raw_ret),
                 "sentiment_cycle": metric.sentiment_cycle or "未知",
                 "gap_pct": metric.gap_pct,
                 "turnover_rate": metric.turnover_rate,
@@ -299,16 +381,25 @@ def compute_strategy_stats_summary(
     kpi = _compute_metrics_from_samples(settled_samples, fee_rate=fee_rate)
     kpi["pending_count"] = pending_count
     kpi["excluded_untradeable_count"] = excluded_untradeable_count
+    kpi["excluded_neutral_count"] = excluded_neutral_count
+    kpi["excluded_mock_count"] = excluded_mock_count
     kpi["return_horizon"] = effective_horizon
     kpi["fee_rate"] = fee_rate
     kpi["exclude_untradeable"] = exclude_untradeable
 
+    dir_labels = {"bullish": "看多信号", "bearish": "看空避险", "neutral": "中性观望"}
     breakdowns = {
         "by_strategy": _aggregate_breakdown(
             settled_samples,
             key_fn=lambda s: STRATEGY_LABELS.get(s["strategy_profile"], s["strategy_profile"]),
             fee_rate=fee_rate,
             order=["短线情绪/题材", "中线波段/趋势", "事件驱动/潜伏", "自定义权重"],
+        ),
+        "by_direction": _aggregate_breakdown(
+            settled_samples,
+            key_fn=lambda s: dir_labels.get(s["signal_direction"], s["signal_direction"]),
+            fee_rate=fee_rate,
+            order=["看多信号", "看空避险", "中性观望"],
         ),
         "by_sentiment_cycle": _aggregate_breakdown(
             settled_samples,

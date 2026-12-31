@@ -20,10 +20,11 @@ from sqlalchemy.orm import Session
 
 from app.collectors.manager import collector_manager
 from app.collectors.stock_directory import (
+    compute_limit_prices,
     ensure_stock_directory_seeded,
-    limit_pct_for_symbol,
-    lookup_stock,
+    price_precision_for_symbol,
 )
+from app.config import get_settings
 from app.db.models import (
     AuctionSnapshot,
     DailyStockMetric,
@@ -53,14 +54,16 @@ def _is_valid_trading_bar(metric: DailyStockMetric) -> bool:
 
 
 def _is_open_limit_up_untradeable(metric: DailyStockMetric) -> bool:
-    """True when stock opens at limit-up (one-word board or open >= limit-up price)."""
+    """True when stock opens at limit-up (one-word board or open >= exact exchange limit-up price)."""
     if metric.is_one_word_board:
         return True
     if metric.pre_close and metric.pre_close > 0:
-        limit_pct = limit_pct_for_symbol(metric.symbol, metric.name)
-        limit_up_price = round(metric.pre_close * (1.0 + limit_pct / 100.0 - 0.002), 2)
-        if metric.open >= limit_up_price:
-            return True
+        limit_up_price, _ = compute_limit_prices(metric.symbol, metric.pre_close, name=metric.name)
+        if limit_up_price is not None:
+            prec = price_precision_for_symbol(metric.symbol)
+            eps = 0.0005 if prec == 3 else 0.005
+            if metric.open >= limit_up_price - eps:
+                return True
     return False
 
 
@@ -84,6 +87,7 @@ def run_daily_close_archive(
     """15:30 daily close archive: UPSERT objective metrics for watchlist + core + today's signal stocks."""
     td = trade_date or latest_trading_day()
     ensure_stock_directory_seeded(db)
+    allow_mock_db = get_settings().data_mode == "mock"
 
     symbols: set[str] = set()
     for w in db.scalars(select(Watchlist)).all():
@@ -97,38 +101,58 @@ def run_daily_close_archive(
     if not symbols:
         symbols.update(DEFAULT_DEMO_AUCTION_SYMBOLS)
 
-    # Latest market sentiment snapshot for `td`
-    sent_row = db.scalar(
-        select(MarketSentimentSnapshot)
-        .where(MarketSentimentSnapshot.trade_date == td)
-        .order_by(MarketSentimentSnapshot.snapshot_time.desc())
-        .limit(1)
-    )
-
     now = now_shanghai()
     archived_rows: list[dict[str, Any]] = []
+    skipped_mock = 0
+    skipped_date_mismatch = 0
 
     for sym in sorted(symbols):
-        bars, _ = collector_manager.get_kline(sym, period="daily", count=30)
+        bars, status = collector_manager.get_kline(sym, period="daily", count=30)
         if not bars:
             continue
-        target_bar = next((b for b in bars if str(b["trade_date"]) == td.isoformat()), bars[-1])
+        if status == "Mock" and not allow_mock_db:
+            skipped_mock += 1
+            continue
+
+        exact_bar = next((b for b in bars if str(b["trade_date"])[:10] == td.isoformat()), None)
+        if exact_bar is None:
+            if allow_mock_db:
+                target_bar = bars[-1]
+            else:
+                skipped_date_mismatch += 1
+                logger.info("Skipping archive for %s on %s (no bar for target date; possibly suspended)", sym, td)
+                continue
+        else:
+            target_bar = exact_bar
+
         bar_date = date.fromisoformat(str(target_bar["trade_date"])[:10])
-        tech = compute_technical_analysis(bars)
+        tech = compute_technical_analysis(bars, price_precision=price_precision_for_symbol(sym))
         vol_ratio_map = {x["trade_date"]: x.get("vol_ratio", 1.0) for x in tech["indicators"]}
         boards = _compute_consecutive_boards_for_bars(bars)
         board_map = {str(b["trade_date"]): boards[i] for i, b in enumerate(bars)}
 
-        info = lookup_stock(db, sym)
+        info = collector_manager.resolve_stock_info(sym, db=db, allow_live=not allow_mock_db)
         stock_name = target_bar.get("name") or (info["name"] if info else sym)
 
-        # Merge auction snapshot ONLY if genuinely recorded — otherwise strictly NULL!
-        auc = db.scalar(
-            select(AuctionSnapshot).where(
-                AuctionSnapshot.trade_date == bar_date,
-                AuctionSnapshot.symbol == sym,
-            )
+        # Fetch sentiment snapshot strictly aligned to bar_date (never cross-bind another day's sentiment)
+        sent_stmt = (
+            select(MarketSentimentSnapshot)
+            .where(MarketSentimentSnapshot.trade_date == bar_date)
+            .order_by(MarketSentimentSnapshot.snapshot_time.desc())
+            .limit(1)
         )
+        if not allow_mock_db:
+            sent_stmt = sent_stmt.where(MarketSentimentSnapshot.data_source != "mock")
+        sent_row = db.scalar(sent_stmt)
+
+        # Merge auction snapshot ONLY if genuinely recorded — otherwise strictly NULL!
+        auc_stmt = select(AuctionSnapshot).where(
+            AuctionSnapshot.trade_date == bar_date,
+            AuctionSnapshot.symbol == sym,
+        )
+        if not allow_mock_db:
+            auc_stmt = auc_stmt.where(AuctionSnapshot.auction_source != "mock")
+        auc = db.scalar(auc_stmt)
 
         archived_rows.append(
             {
@@ -326,36 +350,49 @@ def backfill_historical_metrics(
     total_bars_upserted = 0
     signals_created = 0
 
+    allow_mock_db = get_settings().data_mode == "mock"
     for sym in target_symbols:
         bars, status = collector_manager.get_kline(sym, period="daily", count=days)
         if not bars:
             continue
-        tech = compute_technical_analysis(bars)
+        if status == "Mock" and not allow_mock_db:
+            continue
+        tech = compute_technical_analysis(bars, price_precision=price_precision_for_symbol(sym))
         vol_ratio_map = {x["trade_date"]: x.get("vol_ratio", 1.0) for x in tech["indicators"]}
         boards = _compute_consecutive_boards_for_bars(bars)
-        info = lookup_stock(db, sym)
+        info = collector_manager.resolve_stock_info(sym, db=db, allow_live=not allow_mock_db)
         stock_name = info["name"] if info else sym
 
         rows_to_upsert: list[dict[str, Any]] = []
         for idx, b in enumerate(bars):
             td = date.fromisoformat(str(b["trade_date"])[:10])
-            # Historical daily bars do NOT fabricate auction volume/amount — leave NULL unless Tushare fills it!
-            # Only gap_pct can be omitted as NULL when auction source is absent to respect strict NULL invariant.
-            # When Tushare Pro is configured, try optional historical open/close auction enrichment cleanly.
-            gap_pct = None
-            auc_vol = None
-            auc_amt = None
-            auc_ratio = None
-            auc_src = None
-            closing_dev = None
+            # Merge genuine persisted AuctionSnapshot if present; otherwise keep strictly NULL
+            auc_stmt = select(AuctionSnapshot).where(
+                AuctionSnapshot.trade_date == td,
+                AuctionSnapshot.symbol == sym,
+            )
+            if not allow_mock_db:
+                auc_stmt = auc_stmt.where(AuctionSnapshot.auction_source != "mock")
+            auc = db.scalar(auc_stmt)
 
-            # Estimate macro cycle bucket deterministically only if sentiment snapshot exists for `td`
-            sent_snap = db.scalar(
+            gap_pct = auc.gap_pct if auc else None
+            auc_vol = auc.auction_volume if auc else None
+            auc_amt = auc.auction_amount if auc else None
+            auc_ratio = auc.auction_amt_ratio if auc else None
+            auc_src = auc.auction_source if auc else None
+            closing_dev = auc.closing_auction_dev if auc else None
+            pre_drop_flag = auc.pre_drop_flag if auc else None
+            late_surge_flag = auc.late_surge_flag if auc else None
+
+            sent_stmt = (
                 select(MarketSentimentSnapshot)
                 .where(MarketSentimentSnapshot.trade_date == td)
                 .order_by(MarketSentimentSnapshot.snapshot_time.desc())
                 .limit(1)
             )
+            if not allow_mock_db:
+                sent_stmt = sent_stmt.where(MarketSentimentSnapshot.data_source != "mock")
+            sent_snap = db.scalar(sent_stmt)
 
             rows_to_upsert.append(
                 {
@@ -388,8 +425,8 @@ def backfill_historical_metrics(
                     "auction_volume": auc_vol,
                     "auction_amount": auc_amt,
                     "auction_amt_ratio": auc_ratio,
-                    "pre_drop_flag": None,
-                    "late_surge_flag": None,
+                    "pre_drop_flag": pre_drop_flag,
+                    "late_surge_flag": late_surge_flag,
                     "closing_auction_dev": closing_dev,
                     "auction_source": auc_src,
                     "market_sentiment_score": sent_snap.sentiment_score if sent_snap else None,

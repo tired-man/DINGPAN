@@ -27,6 +27,7 @@ class AnalyzeRequest(BaseModel):
     custom_weights: dict[str, float] | None = None
     entry_basis: str = Field(default="t_close", pattern="^(t_close|t1_open)$")
     persist_signal: bool = True
+    allow_llm: bool = True
 
 
 @router.get("/strategies")
@@ -53,6 +54,59 @@ def analyze_stock(payload: AnalyzeRequest, db: Session = Depends(get_db)) -> dic
         custom_weights=weights,
         entry_basis=payload.entry_basis,
         persist_signal=payload.persist_signal,
+        allow_llm=payload.allow_llm,
+    )
+
+
+@router.get("/signals/latest")
+def get_latest_signal_or_baseline(
+    symbol: str = Query(..., min_length=6, max_length=12),
+    strategy_profile: str | None = None,
+    db: Session = Depends(get_db),
+) -> dict:
+    """Zero-LLM-cost endpoint for switching stocks: return latest cached signal or rule-only baseline."""
+    sym = symbol.strip()
+    prefs = _load_preferences(db)
+    profile = strategy_profile or prefs.get("active_strategy_profile", "short_term")
+    if profile not in {"short_term", "swing_trend", "event_driven", "custom"}:
+        profile = "short_term"
+
+    row = db.scalar(
+        select(StrategySignal)
+        .where(StrategySignal.symbol == sym, StrategySignal.strategy_profile == profile)
+        .order_by(StrategySignal.created_at.desc())
+        .limit(1)
+    )
+    if row and row.ai_result_json:
+        try:
+            saved = json.loads(row.ai_result_json)
+            if isinstance(saved, dict) and "trend_scenarios" in saved and "dimension_scores" in saved:
+                from app.ai.strategies import STRATEGY_PRESETS
+                from app.collectors.manager import collector_manager
+
+                stock = collector_manager.resolve_stock_info(sym, db=db, allow_live=False)
+                preset = STRATEGY_PRESETS.get(profile)
+                return {
+                    "signal_id": row.id,
+                    "trade_date": row.trade_date.isoformat(),
+                    "stock": stock,
+                    "strategy_profile": row.strategy_profile,
+                    "strategy_label": preset.label if preset else row.strategy_profile,
+                    "data_status": "Cached",
+                    "metrics_snapshot": json.loads(row.metrics_snapshot_json or "{}"),
+                    **saved,
+                }
+        except Exception:
+            pass
+
+    # Fallback: zero-cost quantitative baseline without invoking LLM API
+    return analyze_stock_multidimensional(
+        db=db,
+        symbol=sym,
+        strategy_profile=profile,
+        custom_weights=prefs.get("custom_weights"),
+        persist_signal=False,
+        allow_llm=False,
     )
 
 

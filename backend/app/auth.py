@@ -19,6 +19,7 @@ TOKEN_TTL_SECONDS = 7 * 24 * 3600  # 7 days
 PUBLIC_PATH_PREFIXES = (
     "/api/health",
     "/api/auth/",
+    "/api/internal/cron/",
     "/docs",
     "/openapi.json",
     "/redoc",

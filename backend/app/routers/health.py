@@ -6,6 +6,7 @@ from fastapi import APIRouter
 
 from app.config import get_settings
 from app.db.session import check_db_connection
+from app.engines.alert_engine import configured_webhook_channels
 from app.runtime_state import runtime_state
 from app.timezone import get_trading_phase, now_shanghai, trading_phase_label
 
@@ -19,6 +20,7 @@ def health_check() -> dict:
     db_ok, db_msg = check_db_connection()
     now_cst = now_shanghai()
     phase = get_trading_phase(now_cst)
+    persistence_warning = settings.app_env == "production" and settings.is_ephemeral_db
 
     return {
         "status": "ok" if db_ok else "degraded",
@@ -26,6 +28,8 @@ def health_check() -> dict:
             "connected": db_ok,
             "dialect": settings.db_dialect,
             "detail": db_msg,
+            "is_ephemeral_db": settings.is_ephemeral_db,
+            "persistence_warning": persistence_warning,
         },
         "data_source": {
             "status": runtime_state.data_status,
@@ -34,6 +38,7 @@ def health_check() -> dict:
             "mode": settings.data_mode,
             "tdx_mode": settings.tdx_mode,
             "tdx_configured": settings.tdx_configured,
+            "tdx_direct_enabled": settings.tdx_direct_enabled,
             "tushare_configured": bool(settings.tushare_token.strip()),
             "data_proxy_configured": bool(settings.data_proxy_url.strip()),
             "last_update": (
@@ -42,6 +47,7 @@ def health_check() -> dict:
                 else None
             ),
             "last_error": runtime_state.last_error,
+            "endpoint_statuses": runtime_state.endpoint_statuses,
         },
         "time": {
             "timezone": "Asia/Shanghai",
@@ -56,6 +62,7 @@ def health_check() -> dict:
             "job_count": len(runtime_state.scheduler_jobs),
             "jobs": runtime_state.scheduler_jobs,
             "last_runs": runtime_state.last_job_runs,
+            "cron_secret_configured": bool(settings.cron_secret.strip()),
         },
         "ai": {
             "llm_configured": settings.llm_configured,
@@ -63,6 +70,9 @@ def health_check() -> dict:
             "fast_model": settings.llm_fast_model,
             "reasoning_model": settings.llm_reasoning_model,
             "llm_proxy_configured": bool(settings.llm_proxy_url.strip()),
+        },
+        "alerts": {
+            "webhooks_configured": configured_webhook_channels(),
         },
         "auth": {
             "password_gate_enabled": settings.auth_enabled,

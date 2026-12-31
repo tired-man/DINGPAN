@@ -150,10 +150,16 @@ export interface EventMarker {
   summary: string;
 }
 
+export type ChartPeriod = "minute" | "5m" | "15m" | "30m" | "60m" | "daily" | "weekly" | "monthly";
+export type AdjustMode = "qfq" | "hfq" | "none";
+export type SubIndicator = "macd" | "kdj" | "rsi" | "none";
+
 export interface KLineResponse {
   stock: StockInfo;
   period: string;
+  adjust?: AdjustMode | string;
   data_status: DataStatus;
+  flow_data_status?: DataStatus;
   bars: KLineBar[];
   latest: KLineBar;
   signals: TechSignal[];
@@ -161,6 +167,164 @@ export interface KLineResponse {
   technical_score: number;
   capital_flow: CapitalFlow;
   event_markers: EventMarker[];
+}
+
+export interface MinutePoint {
+  time: string;
+  price: number;
+  avg_price: number;
+  volume: number;
+  amount: number;
+  pct_chg: number;
+}
+
+export interface OrderBookLevel {
+  level: number;
+  price: number;
+  volume: number;
+}
+
+export interface TradeTick {
+  time: string;
+  price: number;
+  volume: number;
+  amount: number;
+  side: "B" | "S" | "M" | string;
+}
+
+export interface OrderBookData {
+  symbol: string;
+  name: string;
+  market: string;
+  price: number;
+  pre_close: number;
+  open: number;
+  high: number;
+  low: number;
+  change: number;
+  pct_chg: number;
+  volume: number;
+  amount: number;
+  turnover_rate: number;
+  amplitude?: number;
+  vol_ratio?: number;
+  outer_vol: number;
+  inner_vol: number;
+  bids: OrderBookLevel[];
+  asks: OrderBookLevel[];
+  bid1?: number;
+  bid1_vol?: number;
+  ask1?: number;
+  ask1_vol?: number;
+  bid_ask_diff: number;
+  bid_ask_ratio: number;
+  ticks?: TradeTick[];
+  data_source?: string;
+}
+
+export interface MinuteResponse {
+  stock: StockInfo;
+  trade_date: string;
+  pre_close: number;
+  points: MinutePoint[];
+  quote: OrderBookData | null;
+  data_status: DataStatus;
+  provider: string;
+  updated_at: string;
+}
+
+export interface OrderBookResponse {
+  stock: StockInfo;
+  data_status: DataStatus;
+  provider: string;
+  updated_at: string;
+  book: OrderBookData;
+}
+
+export interface BatchQuotesResponse {
+  data_status: DataStatus;
+  updated_at: string;
+  items: OrderBookData[];
+}
+
+export interface SectorRankItem {
+  name: string;
+  pct_chg: number;
+  main_net_inflow: number;
+  up_count: number;
+  down_count: number;
+  leader_symbol: string;
+  leader_name: string;
+  leader_pct_chg: number;
+}
+
+export interface LimitUpLadderItem {
+  symbol: string;
+  name: string;
+  consecutive_boards: number;
+  industry: string;
+  first_seal_time: string;
+  seal_amount: number;
+  pct_chg: number;
+  turnover_rate: number;
+  amount: number;
+}
+
+export interface BrokenPoolItem {
+  symbol: string;
+  name: string;
+  industry: string;
+  pct_chg: number;
+  broken_count: number;
+  turnover_rate: number;
+  amount: number;
+}
+
+export interface LimitDownPoolItem {
+  symbol: string;
+  name: string;
+  industry: string;
+  pct_chg: number;
+  turnover_rate: number;
+  amount: number;
+}
+
+export interface MarketDepthResponse {
+  trade_date: string;
+  data_status: DataStatus;
+  updated_at: string;
+  industries: SectorRankItem[];
+  concepts: SectorRankItem[];
+  limit_up_ladder: LimitUpLadderItem[];
+  broken_pool: BrokenPoolItem[];
+  limit_down_pool: LimitDownPoolItem[];
+}
+
+export interface PriceAlertRule {
+  id: number;
+  symbol: string;
+  name: string;
+  alert_type: "price_above" | "price_below" | "pct_above" | "pct_below" | "vol_ratio_above" | string;
+  threshold: number;
+  enabled: boolean;
+  cooldown_minutes: number;
+  channels: string[];
+  note: string;
+  last_triggered_at: string | null;
+  created_at: string | null;
+}
+
+export interface AlertEventItem {
+  id: number;
+  alert_id: number | null;
+  symbol: string;
+  name: string;
+  alert_type: string;
+  message: string;
+  trigger_price: number | null;
+  trigger_pct: number | null;
+  channels_notified: string[];
+  triggered_at: string | null;
 }
 
 export interface DimensionWeights {

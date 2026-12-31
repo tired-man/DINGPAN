@@ -15,9 +15,11 @@ from app.config import get_settings
 from app.db.session import get_session_factory, init_db
 from app.logging_config import configure_logging
 from app.routers import ai_router
+from app.routers import alerts as alerts_router
 from app.routers import auction as auction_router
 from app.routers import auth as auth_router
 from app.routers import health as health_router
+from app.routers import internal_cron as internal_cron_router
 from app.routers import market as market_router
 from app.routers import settings as settings_router
 from app.routers import stats as stats_router
@@ -56,7 +58,7 @@ def create_app() -> FastAPI:
     settings = get_settings()
     app = FastAPI(
         title="DINGPAN A股实时分析与策略复盘平台",
-        version="0.4.0",
+        version="0.5.0",
         description="A股实时快讯、情绪周期、集合竞价监控、多策略LLM研判与胜率归因平台",
         lifespan=lifespan,
     )
@@ -78,6 +80,8 @@ def create_app() -> FastAPI:
     app.include_router(watchlist_router.router)
     app.include_router(ai_router.router)
     app.include_router(stats_router.router)
+    app.include_router(alerts_router.router)
+    app.include_router(internal_cron_router.router)
 
     @app.websocket("/ws/live")
     async def ws_live(websocket: WebSocket):

@@ -40,6 +40,14 @@ def cross_check_extracted_candidates(
 
         if len(raw_sym) == 6:
             matched = lookup_stock(db, raw_sym)
+            if not matched:
+                from app.collectors.manager import collector_manager
+                from app.collectors.stock_directory import is_valid_cn_security_code
+
+                if is_valid_cn_security_code(raw_sym):
+                    resolved = collector_manager.resolve_stock_info(raw_sym, db=db, allow_live=True)
+                    if resolved and resolved.get("name") and resolved["name"] != raw_sym:
+                        matched = resolved
             if matched:
                 if raw_name and matched["name"].replace(" ", "") != raw_name.replace(" ", ""):
                     mismatch = True
