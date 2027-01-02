@@ -1,0 +1,45 @@
+# 本地单机 / 家庭主机异地组网（Tailscale / ZeroTier / LAN）编排
+# 绑定 0.0.0.0，外部设备可直接通过 http://<主机IP或Tailscale-IP>:3000 访问
+services:
+  backend:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    container_name: dingpan-local-backend
+    restart: unless-stopped
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      TZ: Asia/Shanghai
+      DATABASE_URL: ${DATABASE_URL:-sqlite:////app/data/ashare.db}
+      ENABLE_SCHEDULER: ${ENABLE_SCHEDULER:-true}
+    ports:
+      - "0.0.0.0:8000:8000"
+    volumes:
+      - ./data:/app/data
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/health', timeout=5)"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 15s
+
+  frontend:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+      args:
+        NEXT_PUBLIC_API_BASE: ""
+    container_name: dingpan-local-frontend
+    restart: unless-stopped
+    environment:
+      TZ: Asia/Shanghai
+      BACKEND_INTERNAL_URL: http://backend:8000
+      HOSTNAME: "0.0.0.0"
+      PORT: "3000"
+    ports:
+      - "0.0.0.0:3000:3000"
+    depends_on:
+      backend:
+        condition: service_healthy
