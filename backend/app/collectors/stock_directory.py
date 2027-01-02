@@ -257,11 +257,23 @@ def enrich_stock_info(info: dict) -> dict:
     }
 
 
+_SEEDED_BIND_KEYS: dict[int, int] = {}
+
+
 def ensure_stock_directory_seeded(db: Session) -> int:
     """Seed stock_directory with curated A-share stocks & ETFs without overwriting live names."""
+    bind = db.get_bind()
+    bind_id = id(bind)
+    cached_count = _SEEDED_BIND_KEYS.get(bind_id)
+    if cached_count is not None:
+        return cached_count
+
     count = db.scalar(select(func.count()).select_from(StockDirectory)) or 0
     has_etf_seed = db.get(StockDirectory, "588710") is not None
     if count >= len(SEED_STOCKS) and has_etf_seed:
+        if len(_SEEDED_BIND_KEYS) > 32:
+            _SEEDED_BIND_KEYS.clear()
+        _SEEDED_BIND_KEYS[bind_id] = count
         return count
     now = now_shanghai()
     rows = [
@@ -282,7 +294,11 @@ def ensure_stock_directory_seeded(db: Session) -> int:
         do_nothing=True,
     )
     db.commit()
-    return db.scalar(select(func.count()).select_from(StockDirectory)) or len(rows)
+    final_count = db.scalar(select(func.count()).select_from(StockDirectory)) or len(rows)
+    if len(_SEEDED_BIND_KEYS) > 32:
+        _SEEDED_BIND_KEYS.clear()
+    _SEEDED_BIND_KEYS[bind_id] = final_count
+    return final_count
 
 
 def upsert_stock_directory_entry(

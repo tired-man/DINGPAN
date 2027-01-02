@@ -17,6 +17,7 @@ import type {
   AnalysisResult,
   AuctionRadarResponse,
   BatchQuotesResponse,
+  BoardMetrics,
   ChartPeriod,
   ColorSchemeMode,
   DimensionWeights,
@@ -28,37 +29,50 @@ import type {
   OrderBookData,
   OrderBookResponse,
   PriceAlertRule,
+  RealtimeSnapshotResponse,
   ReviewNote,
+  ShortTermLiveSignal,
+  ShortTermSentinelConfig,
   StrategyPreset,
   StrategyProfileKey,
   WatchlistResponse,
 } from "@/lib/types";
 import { useLiveWebSocket } from "@/lib/ws";
 
-function playAlertChime() {
+function playAlertChime(tone: "attack" | "danger" = "attack") {
   try {
-    const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+    const AudioCtx =
+      window.AudioContext ||
+      (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
     if (!AudioCtx) return;
     const ctx = new AudioCtx();
     const now = ctx.currentTime;
-    const playTone = (freq: number, start: number, dur: number) => {
+    const playTone = (freq: number, start: number, dur: number, wave: OscillatorType = "sine") => {
       const osc = ctx.createOscillator();
       const gain = ctx.createGain();
-      osc.type = "sine";
+      osc.type = wave;
       osc.frequency.setValueAtTime(freq, start);
       gain.gain.setValueAtTime(0.001, start);
-      gain.gain.exponentialRampToValueAtTime(0.12, start + 0.02);
+      gain.gain.exponentialRampToValueAtTime(0.13, start + 0.02);
       gain.gain.exponentialRampToValueAtTime(0.001, start + dur);
       osc.connect(gain);
       gain.connect(ctx.destination);
       osc.start(start);
       osc.stop(start + dur);
     };
-    playTone(880, now, 0.14);
-    playTone(1174.66, now + 0.15, 0.22);
+    if (tone === "danger") {
+      // Urgent descending warning chime for board-break / seal-depleting / rapid-dive
+      playTone(740, now, 0.16, "triangle");
+      playTone(523.25, now + 0.18, 0.24, "triangle");
+    } else {
+      // Crisp ascending attack triad for limit-up approach / rocket surge / block buy
+      playTone(880, now, 0.12, "sine");
+      playTone(1174.66, now + 0.13, 0.14, "sine");
+      playTone(1396.91, now + 0.28, 0.18, "sine");
+    }
     setTimeout(() => {
       ctx.close().catch(() => {});
-    }, 600);
+    }, 700);
   } catch {
     // ignore autoplay restriction errors
   }
@@ -73,9 +87,15 @@ export default function HomePage() {
   const [activeTab, setActiveTab] = useState<ActiveTab>("workbench");
   const [syncModalOpen, setSyncModalOpen] = useState(false);
   const [alertsModalOpen, setAlertsModalOpen] = useState(false);
+  const [alertsInitialTab, setAlertsInitialTab] = useState<"sentinel" | "rules">("sentinel");
   const [settingsModalOpen, setSettingsModalOpen] = useState(false);
   const [activeAlertCount, setActiveAlertCount] = useState(0);
   const [alertSoundEnabled, setAlertSoundEnabled] = useState(true);
+
+  // Short-term intraday radar & sentinel state
+  const [shortTermEvents, setShortTermEvents] = useState<AlertEventItem[]>([]);
+  const [sentinelConfig, setSentinelConfig] = useState<ShortTermSentinelConfig | null>(null);
+  const [scanningShortTerm, setScanningShortTerm] = useState(false);
 
   // Global user preferences
   const [colorScheme, setColorScheme] = useState<ColorSchemeMode>("red_up");
@@ -106,6 +126,8 @@ export default function HomePage() {
   const [minuteData, setMinuteData] = useState<MinuteResponse | null>(null);
   const [minuteLoading, setMinuteLoading] = useState(false);
   const [orderBook, setOrderBook] = useState<OrderBookResponse | null>(null);
+  const [boardMetrics, setBoardMetrics] = useState<BoardMetrics | null>(null);
+  const [liveSignals, setLiveSignals] = useState<ShortTermLiveSignal[]>([]);
 
   const [analysis, setAnalysis] = useState<AnalysisResult | null>(null);
   const [analyzing, setAnalyzing] = useState(false);
@@ -214,10 +236,11 @@ export default function HomePage() {
   const loadKline = useCallback(
     async (sym: string, period: ChartPeriod = klinePeriod, adj: AdjustMode = adjustMode) => {
       const apiPeriod = period === "minute" ? "daily" : period;
+      const isMinBar = apiPeriod === "5m" || apiPeriod === "15m" || apiPeriod === "30m" || apiPeriod === "60m";
       setKlineLoading(true);
       try {
         const res = await apiFetch<KLineResponse>(
-          `/api/market/kline/${encodeURIComponent(sym)}?period=${apiPeriod}&adjust=${adj}&count=120`
+          `/api/market/kline/${encodeURIComponent(sym)}?period=${apiPeriod}&adjust=${adj}&count=120&include_flow=${!isMinBar}`
         );
         setKlineData(res);
       } finally {
@@ -227,15 +250,19 @@ export default function HomePage() {
     [klinePeriod, adjustMode]
   );
 
-  const loadMinuteAndBook = useCallback(async (sym: string, silent = false) => {
+  const loadRealtimeSnapshot = useCallback(async (sym: string, silent = false, force = false) => {
     if (!silent) setMinuteLoading(true);
     try {
-      const [minRes, bookRes] = await Promise.all([
-        apiFetch<MinuteResponse>(`/api/market/minute/${encodeURIComponent(sym)}`),
-        apiFetch<OrderBookResponse>(`/api/market/orderbook/${encodeURIComponent(sym)}`),
-      ]);
-      setMinuteData(minRes);
-      setOrderBook(bookRes);
+      const snap = await apiFetch<RealtimeSnapshotResponse>(
+        `/api/market/snapshot/${encodeURIComponent(sym)}?force_refresh=${force}`
+      );
+      setMinuteData(snap.minute);
+      setOrderBook(snap.orderbook);
+      setBoardMetrics(snap.board_metrics);
+      setLiveSignals(snap.live_signals || []);
+      if (snap.orderbook?.book?.price > 0) {
+        setQuotesMap((prev) => ({ ...prev, [sym]: snap.orderbook.book }));
+      }
     } finally {
       if (!silent) setMinuteLoading(false);
     }
@@ -304,10 +331,16 @@ export default function HomePage() {
     }
   }, []);
 
-  const loadAlertCount = useCallback(async () => {
+  const loadAlertsAndShortTermFeed = useCallback(async () => {
     try {
-      const res = await apiFetch<{ rules: PriceAlertRule[] }>("/api/alerts");
+      const res = await apiFetch<{
+        rules: PriceAlertRule[];
+        events: AlertEventItem[];
+        sentinel?: ShortTermSentinelConfig;
+      }>("/api/alerts");
       setActiveAlertCount((res.rules || []).filter((r) => r.enabled).length);
+      if (res.sentinel) setSentinelConfig(res.sentinel);
+      setShortTermEvents((res.events || []).filter((e) => e.alert_type !== "test"));
     } catch {
       // ignore
     }
@@ -333,38 +366,53 @@ export default function HomePage() {
       loadWatchlist(),
       loadNews(1, false),
       loadStrategiesAndSettings(),
-      loadAlertCount(),
+      loadAlertsAndShortTermFeed(),
     ]).catch((err) => showToast(err instanceof Error ? err.message : "初始化数据加载失败"));
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [authChecked, authenticated]);
 
-  // 3. Load K-line, minute/orderbook, notes, and zero-LLM-cost baseline on symbol/period/adjust change
+  // 3. Prioritize single coalesced /api/market/snapshot on symbol change; defer daily K-line by 180ms when in minute mode
   useEffect(() => {
     if (!authChecked || !authenticated) return;
+    if (klinePeriod === "minute") {
+      const timer = setTimeout(() => {
+        loadKline(selectedSymbol, "minute", adjustMode).catch(() => {});
+      }, 180);
+      return () => clearTimeout(timer);
+    }
     loadKline(selectedSymbol, klinePeriod, adjustMode).catch(() => {});
   }, [authChecked, authenticated, selectedSymbol, klinePeriod, adjustMode, loadKline]);
 
   useEffect(() => {
     if (!authChecked || !authenticated) return;
-    loadMinuteAndBook(selectedSymbol, false).catch(() => {});
+    loadRealtimeSnapshot(selectedSymbol, false).catch(() => {});
     loadNotes(selectedSymbol).catch(() => {});
     loadLatestBaseline(selectedSymbol, activeStrategy).catch(() => {});
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [authChecked, authenticated, selectedSymbol]);
 
-  // 3b. Intraday 8-second auto-refresh for minute chart, 5-level order book & watchlist quotes
+  // 3b. Intraday 8-second auto-refresh using single coalesced snapshot + watchlist batch quotes
   useEffect(() => {
     if (!authChecked || !authenticated || !autoRefresh || activeTab !== "workbench") return;
     const timer = setInterval(() => {
       if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
-      loadMinuteAndBook(selectedSymbol, true).catch(() => {});
+      loadRealtimeSnapshot(selectedSymbol, true).catch(() => {});
       const syms = (watchlist?.items || []).map((x) => x.symbol);
       if (syms.length) {
         loadBatchQuotes(syms, false).catch(() => {});
       }
     }, 8000);
     return () => clearInterval(timer);
-  }, [authChecked, authenticated, autoRefresh, activeTab, selectedSymbol, watchlist, loadMinuteAndBook, loadBatchQuotes]);
+  }, [
+    authChecked,
+    authenticated,
+    autoRefresh,
+    activeTab,
+    selectedSymbol,
+    watchlist,
+    loadRealtimeSnapshot,
+    loadBatchQuotes,
+  ]);
 
   // 4. Load auction radar or market depth when user switches tabs
   useEffect(() => {
@@ -375,6 +423,69 @@ export default function HomePage() {
       loadMarketDepth(false).catch(() => {});
     }
   }, [authChecked, authenticated, activeTab, auctionData, depthData, loadAuctionRadar, loadMarketDepth]);
+
+  // 4b. Global Trading Hotkeys (/ quick search, ArrowUp/ArrowDown switch watchlist stock, Alt+1/2/3/A)
+  useEffect(() => {
+    if (!authChecked || !authenticated) return;
+    function onKeyDown(e: KeyboardEvent) {
+      if (syncModalOpen || alertsModalOpen || settingsModalOpen) return;
+      const target = e.target as HTMLElement | null;
+      const tag = target?.tagName?.toLowerCase();
+      const isTyping =
+        tag === "input" || tag === "textarea" || tag === "select" || target?.isContentEditable;
+
+      if (!isTyping && e.key === "/") {
+        e.preventDefault();
+        const searchEl = document.getElementById("stock-quick-search") as HTMLInputElement | null;
+        searchEl?.focus();
+        return;
+      }
+
+      if (!isTyping && (e.key === "ArrowDown" || e.key === "ArrowUp")) {
+        const items = watchlist?.items || [];
+        if (items.length >= 2) {
+          e.preventDefault();
+          const curIdx = items.findIndex((w) => w.symbol === selectedSymbol);
+          const nextIdx =
+            e.key === "ArrowDown"
+              ? (curIdx + 1) % items.length
+              : (curIdx - 1 + items.length) % items.length;
+          setSelectedSymbol(items[nextIdx].symbol);
+          setActiveTab("workbench");
+        }
+        return;
+      }
+
+      if (e.altKey) {
+        if (e.key === "1") {
+          e.preventDefault();
+          setActiveTab("workbench");
+          setKlinePeriod("minute");
+        } else if (e.key === "2") {
+          e.preventDefault();
+          setActiveTab("workbench");
+          setKlinePeriod("daily");
+        } else if (e.key === "3") {
+          e.preventDefault();
+          setActiveTab("depth");
+        } else if (e.key.toLowerCase() === "a") {
+          e.preventDefault();
+          setAlertsInitialTab("sentinel");
+          setAlertsModalOpen(true);
+        }
+      }
+    }
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [
+    authChecked,
+    authenticated,
+    syncModalOpen,
+    alertsModalOpen,
+    settingsModalOpen,
+    watchlist,
+    selectedSymbol,
+  ]);
 
   // 5. Real-time WebSocket stream
   const { connected: wsConnected } = useLiveWebSocket(authChecked && authenticated, (msg) => {
@@ -393,9 +504,21 @@ export default function HomePage() {
       loadAuctionRadar(false).catch(() => {});
     } else if (msg.type === "price_alert" && msg.data && typeof msg.data === "object") {
       const ev = msg.data as AlertEventItem;
-      showToast(`🔔 告警触发：${ev.message || `${ev.name}(${ev.symbol})`}`);
+      if (ev.alert_type !== "test") {
+        setShortTermEvents((prev) => {
+          const deduped = prev.filter((x) => x.id !== ev.id);
+          return [ev, ...deduped].slice(0, 40);
+        });
+      }
+      const isDanger =
+        ev.tone === "danger" ||
+        ev.direction === "bearish" ||
+        ["board_broken", "seal_depleting", "rapid_dive", "vwap_breakdown", "block_sell", "price_below", "pct_below"].includes(
+          ev.alert_type
+        );
+      showToast(`${isDanger ? "⚠️" : "⚡"} ${ev.message || `${ev.name}(${ev.symbol})`}`);
       if (alertSoundEnabled) {
-        playAlertChime();
+        playAlertChime(isDanger ? "danger" : "attack");
       }
       if (
         typeof window !== "undefined" &&
@@ -403,7 +526,7 @@ export default function HomePage() {
         Notification.permission === "granted"
       ) {
         try {
-          new Notification(`DINGPAN 盘中告警 · ${ev.name || ev.symbol}`, {
+          new Notification(`DINGPAN 短线提醒 · ${ev.name || ev.symbol}`, {
             body: ev.message,
           });
         } catch {
@@ -414,6 +537,45 @@ export default function HomePage() {
   });
 
   // Handlers
+  async function handleScanShortTerm() {
+    setScanningShortTerm(true);
+    try {
+      const res = await apiFetch<{
+        scanned_count: number;
+        short_term_triggered: number;
+        rule_triggered: number;
+        items: AlertEventItem[];
+      }>("/api/alerts/short-term/scan", { method: "POST" });
+      if (res.items) setShortTermEvents(res.items);
+      const total = (res.short_term_triggered || 0) + (res.rule_triggered || 0);
+      showToast(
+        total > 0
+          ? `扫描 ${res.scanned_count} 只自选：捕捉到 ${total} 条短线盘口信号`
+          : `已扫描 ${res.scanned_count} 只自选股：盘口平稳无新增异动`
+      );
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : "短线扫描失败");
+    } finally {
+      setScanningShortTerm(false);
+    }
+  }
+
+  async function handleToggleSentinel(nextEnabled: boolean) {
+    try {
+      const res = await apiFetch<{ sentinel: ShortTermSentinelConfig }>(
+        "/api/alerts/short-term/config",
+        {
+          method: "PUT",
+          body: JSON.stringify({ enabled: nextEnabled }),
+        }
+      );
+      setSentinelConfig(res.sentinel);
+      showToast(nextEnabled ? "已开启自选短线盘口自动哨兵" : "已暂停自选短线自动哨兵");
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : "更新短线哨兵失败");
+    }
+  }
+
   async function handleStrategyChange(nextProfile: StrategyProfileKey) {
     setActiveStrategy(nextProfile);
     try {
@@ -452,6 +614,8 @@ export default function HomePage() {
     const res = await apiFetch<WatchlistResponse>("/api/watchlist/seed-demo", { method: "POST" });
     setWatchlist(res);
     if (res.items[0]) setSelectedSymbol(res.items[0].symbol);
+    const syms = (res.items || []).map((x) => x.symbol);
+    if (syms.length) loadBatchQuotes(syms, false).catch(() => {});
     showToast("已导入 6 只演示自选股（含 4 只竞价核心监控）");
   }
 
@@ -510,7 +674,7 @@ export default function HomePage() {
         loadOverview(true),
         loadNews(newsMinImpact, newsWatchlistOnly, true),
         loadKline(selectedSymbol, klinePeriod, adjustMode),
-        loadMinuteAndBook(selectedSymbol, true),
+        loadRealtimeSnapshot(selectedSymbol, true, true),
         syms.length ? loadBatchQuotes(syms, true) : Promise.resolve(),
         activeTab === "depth" ? loadMarketDepth(true) : Promise.resolve(),
         activeTab === "auction" ? loadAuctionRadar(true) : Promise.resolve(),
@@ -557,7 +721,10 @@ export default function HomePage() {
           setActiveTab("workbench");
         }}
         onOpenWatchlistSync={() => setSyncModalOpen(true)}
-        onOpenAlerts={() => setAlertsModalOpen(true)}
+        onOpenAlerts={() => {
+          setAlertsInitialTab("sentinel");
+          setAlertsModalOpen(true);
+        }}
         activeAlertCount={activeAlertCount}
         onOpenSettings={() => setSettingsModalOpen(true)}
         onRefreshAll={handleRefreshAll}
@@ -590,9 +757,20 @@ export default function HomePage() {
               setNewsWatchlistOnly(wlOnly);
               loadNews(minImp, wlOnly, false).catch(() => {});
             }}
+            shortTermEvents={shortTermEvents}
+            sentinelConfig={sentinelConfig}
+            scanningShortTerm={scanningShortTerm}
+            onScanShortTerm={handleScanShortTerm}
+            onToggleSentinel={handleToggleSentinel}
+            onOpenSentinelSettings={() => {
+              setAlertsInitialTab("sentinel");
+              setAlertsModalOpen(true);
+            }}
             klineData={klineData}
             minuteData={minuteData}
             orderBook={orderBook}
+            boardMetrics={boardMetrics}
+            liveSignals={liveSignals}
             klineLoading={klineLoading}
             minuteLoading={minuteLoading}
             klinePeriod={klinePeriod}
@@ -616,7 +794,10 @@ export default function HomePage() {
             onRunAnalysis={(prof, weights) => runAnalysis(selectedSymbol, prof, weights, true, true)}
             onSaveCustomWeights={handleSaveCustomWeights}
             onCreateNote={handleCreateNote}
-            onOpenAlertForSymbol={() => setAlertsModalOpen(true)}
+            onOpenAlertForSymbol={() => {
+              setAlertsInitialTab("rules");
+              setAlertsModalOpen(true);
+            }}
           />
         )}
 
@@ -669,12 +850,15 @@ export default function HomePage() {
       />
       <AlertsModal
         open={alertsModalOpen}
+        initialTab={alertsInitialTab}
         onClose={() => setAlertsModalOpen(false)}
         defaultSymbol={selectedSymbol}
         defaultPrice={currentSymbolPrice}
         soundEnabled={alertSoundEnabled}
         onToggleSound={() => setAlertSoundEnabled((v) => !v)}
         onRulesChanged={setActiveAlertCount}
+        onSentinelChanged={setSentinelConfig}
+        onEventsUpdated={setShortTermEvents}
         onNotifyToast={showToast}
       />
       <SettingsModal

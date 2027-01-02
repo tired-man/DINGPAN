@@ -1,5 +1,6 @@
 "use client";
 
+import { memo } from "react";
 import { changeTextClass, formatAmountCN, getMarketPalette } from "@/lib/colors";
 import type { ColorSchemeMode, OrderBookResponse } from "@/lib/types";
 
@@ -8,7 +9,7 @@ interface OrderBookPanelProps {
   colorScheme: ColorSchemeMode;
 }
 
-export function OrderBookPanel({ data, colorScheme }: OrderBookPanelProps) {
+export const OrderBookPanel = memo(function OrderBookPanel({ data, colorScheme }: OrderBookPanelProps) {
   const palette = getMarketPalette(colorScheme);
   const book = data?.book;
   const prec = data?.stock.price_precision ?? (data?.stock.asset_type === "etf" ? 3 : 2);
@@ -159,4 +160,4 @@ export function OrderBookPanel({ data, colorScheme }: OrderBookPanelProps) {
       </div>
     </div>
   );
-}
+});

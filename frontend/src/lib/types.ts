@@ -208,6 +208,9 @@ export interface OrderBookData {
   turnover_rate: number;
   amplitude?: number;
   vol_ratio?: number;
+  pe_ttm?: number;
+  float_mv?: number;
+  total_mv?: number;
   outer_vol: number;
   inner_vol: number;
   bids: OrderBookLevel[];
@@ -300,11 +303,87 @@ export interface MarketDepthResponse {
   limit_down_pool: LimitDownPoolItem[];
 }
 
+export interface BoardMetrics {
+  symbol: string;
+  name: string;
+  price: number;
+  pre_close: number;
+  open: number;
+  high: number;
+  low: number;
+  pct_chg: number;
+  limit_pct: number;
+  limit_up_price: number | null;
+  limit_down_price: number | null;
+  dist_to_limit_up_pct: number | null;
+  dist_to_limit_down_pct: number | null;
+  is_limit_up: boolean;
+  is_limit_down: boolean;
+  touched_limit_up: boolean;
+  touched_limit_down: boolean;
+  is_broken_board: boolean;
+  seal_amount: number;
+  seal_to_amount_ratio: number;
+  vwap: number | null;
+  vwap_dev_pct: number;
+  turnover_rate: number;
+  vol_ratio: number;
+  float_mv: number;
+  total_mv: number;
+  amount: number;
+}
+
+export interface ShortTermLiveSignal {
+  symbol: string;
+  name: string;
+  alert_type: string;
+  label: string;
+  badge: string;
+  direction: "bullish" | "bearish" | "neutral" | string;
+  tone: "attack" | "danger" | string;
+  message: string;
+  trigger_price: number;
+  trigger_pct: number;
+  triggered_at: string;
+}
+
+export interface RealtimeSnapshotResponse {
+  stock: StockInfo;
+  trade_date: string;
+  updated_at: string;
+  data_status: DataStatus;
+  minute: MinuteResponse;
+  orderbook: OrderBookResponse;
+  board_metrics: BoardMetrics;
+  live_signals: ShortTermLiveSignal[];
+}
+
+export interface ShortTermSentinelConfig {
+  enabled: boolean;
+  scope: "watchlist" | "core";
+  enabled_types: string[];
+  surge_threshold_pct: number;
+  block_order_wan: number;
+  seal_warn_wan: number;
+  cooldown_minutes: number;
+  push_web: boolean;
+  push_webhook: boolean;
+}
+
+export interface ShortTermSignalCatalogItem {
+  key: string;
+  label: string;
+  direction: string;
+  tone: string;
+  badge: string;
+}
+
 export interface PriceAlertRule {
   id: number;
   symbol: string;
   name: string;
-  alert_type: "price_above" | "price_below" | "pct_above" | "pct_below" | "vol_ratio_above" | string;
+  alert_type: string;
+  alert_type_label?: string;
   threshold: number;
   enabled: boolean;
   cooldown_minutes: number;
@@ -320,6 +399,10 @@ export interface AlertEventItem {
   symbol: string;
   name: string;
   alert_type: string;
+  label?: string;
+  badge?: string;
+  direction?: "bullish" | "bearish" | "neutral" | string;
+  tone?: "attack" | "danger" | string;
   message: string;
   trigger_price: number | null;
   trigger_pct: number | null;

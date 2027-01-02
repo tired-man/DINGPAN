@@ -111,53 +111,61 @@ class AKShareAdapter(MarketDataAdapter):
         return results
 
     def fetch_market_breadth(self) -> dict[str, Any]:
+        from concurrent.futures import ThreadPoolExecutor
+
         ak = _get_ak()
         pd = _get_pd()
         td = today_shanghai()
         td_str = td.strftime("%Y%m%d")
 
-        spot_df = self._call(ak.stock_zh_a_spot_em)
-        if spot_df is None or spot_df.empty:
-            raise RuntimeError("AKShare returned empty A-share spot dataframe")
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            f_spot = pool.submit(self._call, ak.stock_zh_a_spot_em)
+            f_zt = pool.submit(self._call, lambda: ak.stock_zt_pool_em(date=td_str))
+            f_zb = pool.submit(self._call, lambda: ak.stock_zt_pool_zbgc_em(date=td_str))
+            f_prev = pool.submit(self._call, lambda: ak.stock_zt_pool_previous_em(date=td_str))
 
-        pct_col = pd.to_numeric(spot_df.get("涨跌幅"), errors="coerce").dropna()
-        up_count = int((pct_col > 0).sum())
-        down_count = int((pct_col < 0).sum())
-        flat_count = int((pct_col == 0).sum())
-        total_amount = float(pd.to_numeric(spot_df.get("成交额"), errors="coerce").fillna(0).sum())
+            spot_df = f_spot.result()
+            if spot_df is None or spot_df.empty:
+                raise RuntimeError("AKShare returned empty A-share spot dataframe")
 
-        spot_lu, spot_ld = _count_spot_limit_boards(spot_df)
-        limit_up_count = spot_lu
-        max_boards = 1
-        broken_count = 0
-        prev_zt_premium = 0.0
-        limit_down_count = spot_ld
+            pct_col = pd.to_numeric(spot_df.get("涨跌幅"), errors="coerce").dropna()
+            up_count = int((pct_col > 0).sum())
+            down_count = int((pct_col < 0).sum())
+            flat_count = int((pct_col == 0).sum())
+            total_amount = float(pd.to_numeric(spot_df.get("成交额"), errors="coerce").fillna(0).sum())
 
-        try:
-            zt_df = self._call(lambda: ak.stock_zt_pool_em(date=td_str))
-            if zt_df is not None and not zt_df.empty:
-                limit_up_count = len(zt_df)
-                if "连板数" in zt_df.columns:
-                    max_boards = int(pd.to_numeric(zt_df["连板数"], errors="coerce").fillna(1).max())
-        except Exception:
+            spot_lu, spot_ld = _count_spot_limit_boards(spot_df)
             limit_up_count = spot_lu
-
-        try:
-            zb_df = self._call(lambda: ak.stock_zt_pool_zbgc_em(date=td_str))
-            if zb_df is not None and not zb_df.empty:
-                broken_count = len(zb_df)
-        except Exception:
+            max_boards = 1
             broken_count = 0
-
-        try:
-            prev_df = self._call(lambda: ak.stock_zt_pool_previous_em(date=td_str))
-            if prev_df is not None and not prev_df.empty and "涨跌幅" in prev_df.columns:
-                prev_zt_premium = round(
-                    float(pd.to_numeric(prev_df["涨跌幅"], errors="coerce").dropna().mean() or 0.0),
-                    2,
-                )
-        except Exception:
             prev_zt_premium = 0.0
+            limit_down_count = spot_ld
+
+            try:
+                zt_df = f_zt.result()
+                if zt_df is not None and not zt_df.empty:
+                    limit_up_count = len(zt_df)
+                    if "连板数" in zt_df.columns:
+                        max_boards = int(pd.to_numeric(zt_df["连板数"], errors="coerce").fillna(1).max())
+            except Exception:
+                limit_up_count = spot_lu
+
+            try:
+                zb_df = f_zb.result()
+                if zb_df is not None and not zb_df.empty:
+                    broken_count = len(zb_df)
+            except Exception:
+                broken_count = 0
+
+            try:
+                prev_df = f_prev.result()
+                if prev_df is not None and not prev_df.empty and "涨跌幅" in prev_df.columns:
+                    prev_zt_premium = round(
+                        float(pd.to_numeric(prev_df["涨跌幅"], errors="coerce").dropna().mean() or 0.0),
+                        2,
+                    )
+            except Exception:
+                prev_zt_premium = 0.0
 
         broken_rate = round(broken_count / max(1, limit_up_count + broken_count) * 100.0, 2)
         return {
@@ -576,126 +584,150 @@ class AKShareAdapter(MarketDataAdapter):
         return out
 
     def fetch_market_depth(self, trade_date: date | None = None) -> dict[str, Any]:
-        """Fetch industry/concept sector rankings, consecutive-board limit-up ladder, broken & limit-down pools."""
+        """Fetch industry/concept sector rankings, consecutive-board limit-up ladder, broken & limit-down pools concurrently."""
+        from concurrent.futures import ThreadPoolExecutor
+
         ak = _get_ak()
         td = trade_date or today_shanghai()
         td_str = td.strftime("%Y%m%d")
 
-        industries: list[dict[str, Any]] = []
-        try:
-            ind_fn = getattr(ak, "stock_board_industry_name_em", None)
-            if ind_fn is not None:
-                df = self._call(ind_fn)
-                if df is not None and not df.empty:
-                    for _, row in df.head(20).iterrows():
-                        industries.append(
-                            {
-                                "name": str(row.get("板块名称") or ""),
-                                "pct_chg": round(_safe_float(row.get("涨跌幅")), 2),
-                                "main_net_inflow": _safe_float(row.get("主力净流入-净额")),
-                                "up_count": int(_safe_float(row.get("上涨家数"))),
-                                "down_count": int(_safe_float(row.get("下跌家数"))),
-                                "leader_symbol": str(row.get("领涨股票代码") or "").strip(),
-                                "leader_name": str(row.get("领涨股票") or "").strip(),
-                                "leader_pct_chg": round(_safe_float(row.get("领涨股票-涨跌幅")), 2),
-                            }
-                        )
-        except Exception as exc:
-            logger.debug("AKShare industry board fetch skipped: %s", exc)
+        def _load_industries() -> list[dict[str, Any]]:
+            out: list[dict[str, Any]] = []
+            try:
+                ind_fn = getattr(ak, "stock_board_industry_name_em", None)
+                if ind_fn is not None:
+                    df = self._call(ind_fn)
+                    if df is not None and not df.empty:
+                        for _, row in df.head(20).iterrows():
+                            out.append(
+                                {
+                                    "name": str(row.get("板块名称") or ""),
+                                    "pct_chg": round(_safe_float(row.get("涨跌幅")), 2),
+                                    "main_net_inflow": _safe_float(row.get("主力净流入-净额")),
+                                    "up_count": int(_safe_float(row.get("上涨家数"))),
+                                    "down_count": int(_safe_float(row.get("下跌家数"))),
+                                    "leader_symbol": str(row.get("领涨股票代码") or "").strip(),
+                                    "leader_name": str(row.get("领涨股票") or "").strip(),
+                                    "leader_pct_chg": round(_safe_float(row.get("领涨股票-涨跌幅")), 2),
+                                }
+                            )
+            except Exception as exc:
+                logger.debug("AKShare industry board fetch skipped: %s", exc)
+            return out
 
-        concepts: list[dict[str, Any]] = []
-        try:
-            con_fn = getattr(ak, "stock_board_concept_name_em", None)
-            if con_fn is not None:
-                df = self._call(con_fn)
-                if df is not None and not df.empty:
-                    for _, row in df.head(20).iterrows():
-                        concepts.append(
-                            {
-                                "name": str(row.get("板块名称") or ""),
-                                "pct_chg": round(_safe_float(row.get("涨跌幅")), 2),
-                                "main_net_inflow": _safe_float(row.get("主力净流入-净额")),
-                                "up_count": int(_safe_float(row.get("上涨家数"))),
-                                "down_count": int(_safe_float(row.get("下跌家数"))),
-                                "leader_symbol": str(row.get("领涨股票代码") or "").strip(),
-                                "leader_name": str(row.get("领涨股票") or "").strip(),
-                                "leader_pct_chg": round(_safe_float(row.get("领涨股票-涨跌幅")), 2),
-                            }
-                        )
-        except Exception as exc:
-            logger.debug("AKShare concept board fetch skipped: %s", exc)
+        def _load_concepts() -> list[dict[str, Any]]:
+            out: list[dict[str, Any]] = []
+            try:
+                con_fn = getattr(ak, "stock_board_concept_name_em", None)
+                if con_fn is not None:
+                    df = self._call(con_fn)
+                    if df is not None and not df.empty:
+                        for _, row in df.head(20).iterrows():
+                            out.append(
+                                {
+                                    "name": str(row.get("板块名称") or ""),
+                                    "pct_chg": round(_safe_float(row.get("涨跌幅")), 2),
+                                    "main_net_inflow": _safe_float(row.get("主力净流入-净额")),
+                                    "up_count": int(_safe_float(row.get("上涨家数"))),
+                                    "down_count": int(_safe_float(row.get("下跌家数"))),
+                                    "leader_symbol": str(row.get("领涨股票代码") or "").strip(),
+                                    "leader_name": str(row.get("领涨股票") or "").strip(),
+                                    "leader_pct_chg": round(_safe_float(row.get("领涨股票-涨跌幅")), 2),
+                                }
+                            )
+            except Exception as exc:
+                logger.debug("AKShare concept board fetch skipped: %s", exc)
+            return out
 
-        limit_up_ladder: list[dict[str, Any]] = []
-        try:
-            zt_df = self._call(lambda: ak.stock_zt_pool_em(date=td_str))
-            if zt_df is not None and not zt_df.empty:
-                for _, row in zt_df.iterrows():
-                    sym = str(row.get("代码") or "").strip()
-                    if not sym:
-                        continue
-                    raw_ft = str(row.get("首次封板时间") or "").strip()
-                    ft = f"{raw_ft[:2]}:{raw_ft[2:4]}:{raw_ft[4:6]}" if len(raw_ft) == 6 and raw_ft.isdigit() else raw_ft
-                    limit_up_ladder.append(
-                        {
-                            "symbol": sym,
-                            "name": str(row.get("名称") or sym).strip(),
-                            "consecutive_boards": max(1, int(_safe_float(row.get("连板数"), 1.0))),
-                            "industry": str(row.get("所属行业") or "").strip(),
-                            "first_seal_time": ft,
-                            "seal_amount": _safe_float(row.get("封板资金")),
-                            "pct_chg": round(_safe_float(row.get("涨跌幅")), 2),
-                            "turnover_rate": round(_safe_float(row.get("换手率")), 2),
-                            "amount": _safe_float(row.get("成交额")),
-                        }
-                    )
-                limit_up_ladder.sort(key=lambda x: (x["consecutive_boards"], x["seal_amount"]), reverse=True)
-        except Exception as exc:
-            logger.debug("AKShare zt pool fetch skipped: %s", exc)
-
-        broken_pool: list[dict[str, Any]] = []
-        try:
-            zb_df = self._call(lambda: ak.stock_zt_pool_zbgc_em(date=td_str))
-            if zb_df is not None and not zb_df.empty:
-                for _, row in zb_df.head(40).iterrows():
-                    sym = str(row.get("代码") or "").strip()
-                    if not sym:
-                        continue
-                    broken_pool.append(
-                        {
-                            "symbol": sym,
-                            "name": str(row.get("名称") or sym).strip(),
-                            "industry": str(row.get("所属行业") or "").strip(),
-                            "pct_chg": round(_safe_float(row.get("涨跌幅")), 2),
-                            "broken_count": max(1, int(_safe_float(row.get("炸板次数"), 1.0))),
-                            "turnover_rate": round(_safe_float(row.get("换手率")), 2),
-                            "amount": _safe_float(row.get("成交额")),
-                        }
-                    )
-        except Exception as exc:
-            logger.debug("AKShare broken pool fetch skipped: %s", exc)
-
-        limit_down_pool: list[dict[str, Any]] = []
-        try:
-            dt_fn = getattr(ak, "stock_zt_pool_dtgc_em", None)
-            if dt_fn is not None:
-                dt_df = self._call(lambda: dt_fn(date=td_str))
-                if dt_df is not None and not dt_df.empty:
-                    for _, row in dt_df.head(40).iterrows():
+        def _load_zt_ladder() -> list[dict[str, Any]]:
+            out: list[dict[str, Any]] = []
+            try:
+                zt_df = self._call(lambda: ak.stock_zt_pool_em(date=td_str))
+                if zt_df is not None and not zt_df.empty:
+                    for _, row in zt_df.iterrows():
                         sym = str(row.get("代码") or "").strip()
                         if not sym:
                             continue
-                        limit_down_pool.append(
+                        raw_ft = str(row.get("首次封板时间") or "").strip()
+                        ft = f"{raw_ft[:2]}:{raw_ft[2:4]}:{raw_ft[4:6]}" if len(raw_ft) == 6 and raw_ft.isdigit() else raw_ft
+                        out.append(
                             {
                                 "symbol": sym,
                                 "name": str(row.get("名称") or sym).strip(),
+                                "consecutive_boards": max(1, int(_safe_float(row.get("连板数"), 1.0))),
                                 "industry": str(row.get("所属行业") or "").strip(),
+                                "first_seal_time": ft,
+                                "seal_amount": _safe_float(row.get("封板资金")),
                                 "pct_chg": round(_safe_float(row.get("涨跌幅")), 2),
                                 "turnover_rate": round(_safe_float(row.get("换手率")), 2),
                                 "amount": _safe_float(row.get("成交额")),
                             }
                         )
-        except Exception as exc:
-            logger.debug("AKShare limit-down pool fetch skipped: %s", exc)
+                    out.sort(key=lambda x: (x["consecutive_boards"], x["seal_amount"]), reverse=True)
+            except Exception as exc:
+                logger.debug("AKShare zt pool fetch skipped: %s", exc)
+            return out
+
+        def _load_broken() -> list[dict[str, Any]]:
+            out: list[dict[str, Any]] = []
+            try:
+                zb_df = self._call(lambda: ak.stock_zt_pool_zbgc_em(date=td_str))
+                if zb_df is not None and not zb_df.empty:
+                    for _, row in zb_df.head(40).iterrows():
+                        sym = str(row.get("代码") or "").strip()
+                        if not sym:
+                            continue
+                        out.append(
+                            {
+                                "symbol": sym,
+                                "name": str(row.get("名称") or sym).strip(),
+                                "industry": str(row.get("所属行业") or "").strip(),
+                                "pct_chg": round(_safe_float(row.get("涨跌幅")), 2),
+                                "broken_count": max(1, int(_safe_float(row.get("炸板次数"), 1.0))),
+                                "turnover_rate": round(_safe_float(row.get("换手率")), 2),
+                                "amount": _safe_float(row.get("成交额")),
+                            }
+                        )
+            except Exception as exc:
+                logger.debug("AKShare broken pool fetch skipped: %s", exc)
+            return out
+
+        def _load_limit_down() -> list[dict[str, Any]]:
+            out: list[dict[str, Any]] = []
+            try:
+                dt_fn = getattr(ak, "stock_zt_pool_dtgc_em", None)
+                if dt_fn is not None:
+                    dt_df = self._call(lambda: dt_fn(date=td_str))
+                    if dt_df is not None and not dt_df.empty:
+                        for _, row in dt_df.head(40).iterrows():
+                            sym = str(row.get("代码") or "").strip()
+                            if not sym:
+                                continue
+                            out.append(
+                                {
+                                    "symbol": sym,
+                                    "name": str(row.get("名称") or sym).strip(),
+                                    "industry": str(row.get("所属行业") or "").strip(),
+                                    "pct_chg": round(_safe_float(row.get("涨跌幅")), 2),
+                                    "turnover_rate": round(_safe_float(row.get("换手率")), 2),
+                                    "amount": _safe_float(row.get("成交额")),
+                                }
+                            )
+            except Exception as exc:
+                logger.debug("AKShare limit-down pool fetch skipped: %s", exc)
+            return out
+
+        with ThreadPoolExecutor(max_workers=5) as pool:
+            f_ind = pool.submit(_load_industries)
+            f_con = pool.submit(_load_concepts)
+            f_zt = pool.submit(_load_zt_ladder)
+            f_zb = pool.submit(_load_broken)
+            f_dt = pool.submit(_load_limit_down)
+            industries = f_ind.result()
+            concepts = f_con.result()
+            limit_up_ladder = f_zt.result()
+            broken_pool = f_zb.result()
+            limit_down_pool = f_dt.result()
 
         if not (industries or concepts or limit_up_ladder or broken_pool or limit_down_pool):
             raise RuntimeError("AKShare market depth returned empty across all panels")

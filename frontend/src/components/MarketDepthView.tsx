@@ -3,11 +3,13 @@
 import { useMemo, useState } from "react";
 import {
   AlertTriangle,
+  Award,
   Flame,
   Layers,
   RefreshCw,
   TrendingDown,
   TrendingUp,
+  Zap,
 } from "lucide-react";
 import { changeTextClass, formatAmountCN, formatPct } from "@/lib/colors";
 import type {
@@ -34,33 +36,78 @@ export function MarketDepthView({
 }: MarketDepthViewProps) {
   const [sectorTab, setSectorTab] = useState<"industries" | "concepts">("industries");
   const [poolTab, setPoolTab] = useState<"broken" | "limit_down">("broken");
+  const [boardFilter, setBoardFilter] = useState<"all" | "multi" | "high" | "first">("all");
 
   const sectors: SectorRankItem[] = useMemo(() => {
     if (!data) return [];
     return sectorTab === "industries" ? data.industries || [] : data.concepts || [];
   }, [data, sectorTab]);
 
+  // Short-term money-making effect & consecutive-board promotion stats
+  const ecoStats = useMemo(() => {
+    const lu = data?.limit_up_ladder || [];
+    const brk = data?.broken_pool || [];
+    const ld = data?.limit_down_pool || [];
+    const totalAttempts = lu.length + brk.length;
+    const sealSuccessRate = totalAttempts > 0 ? (lu.length / totalAttempts) * 100 : 0;
+
+    const firstCount = lu.filter((x) => (x.consecutive_boards || 1) === 1).length;
+    const secondCount = lu.filter((x) => x.consecutive_boards === 2).length;
+    const thirdCount = lu.filter((x) => x.consecutive_boards === 3).length;
+    const highCount = lu.filter((x) => (x.consecutive_boards || 1) >= 4).length;
+    const multiBoardCount = secondCount + thirdCount + highCount;
+    const multiBoardRatio = lu.length > 0 ? (multiBoardCount / lu.length) * 100 : 0;
+
+    const topDragon = lu.length > 0 ? lu[0] : null;
+    const totalSealAmount = lu.reduce((acc, x) => acc + (x.seal_amount || 0), 0);
+
+    // Top 3 hot themes by limit-up concentration + top concept/industry boards
+    const themeCounts = new Map<string, number>();
+    for (const item of lu) {
+      if (item.industry) {
+        themeCounts.set(item.industry, (themeCounts.get(item.industry) || 0) + 1);
+      }
+    }
+    const hotThemes = [...themeCounts.entries()]
+      .sort((a, b) => b[1] - a[1])
+      .slice(0, 3)
+      .map(([name, cnt]) => ({ name, count: cnt }));
+
+    return {
+      sealSuccessRate,
+      firstCount,
+      secondCount,
+      thirdCount,
+      highCount,
+      multiBoardCount,
+      multiBoardRatio,
+      topDragon,
+      totalSealAmount,
+      hotThemes,
+      limitDownCount: ld.length,
+    };
+  }, [data]);
+
   // Group limit-up ladder by consecutive board height: 4+板, 3板, 2板, 首板
   const ladderGroups = useMemo(() => {
-    const groups: { label: string; minBoards: number; maxBoards: number; items: LimitUpLadderItem[] }[] = [
-      { label: "高度连板 (4板及以上)", minBoards: 4, maxBoards: 99, items: [] },
-      { label: "3连板", minBoards: 3, maxBoards: 3, items: [] },
-      { label: "2连板", minBoards: 2, maxBoards: 2, items: [] },
-      { label: "首板 (1板)", minBoards: 1, maxBoards: 1, items: [] },
+    const groups: { key: string; label: string; minBoards: number; maxBoards: number; items: LimitUpLadderItem[] }[] = [
+      { key: "4plus", label: "高度空间板 (4板及以上)", minBoards: 4, maxBoards: 99, items: [] },
+      { key: "3", label: "3连板 (成妖分水岭)", minBoards: 3, maxBoards: 3, items: [] },
+      { key: "2", label: "2连板 (接力确认)", minBoards: 2, maxBoards: 2, items: [] },
+      { key: "1", label: "首板 (发酵启动)", minBoards: 1, maxBoards: 1, items: [] },
     ];
     for (const item of data?.limit_up_ladder || []) {
       const b = Math.max(1, item.consecutive_boards || 1);
+      if (boardFilter === "multi" && b < 2) continue;
+      if (boardFilter === "high" && b < 3) continue;
+      if (boardFilter === "first" && b !== 1) continue;
       const target = groups.find((g) => b >= g.minBoards && b <= g.maxBoards);
       if (target) target.items.push(item);
     }
     return groups;
-  }, [data]);
+  }, [data, boardFilter]);
 
-  const maxBoardHeight = useMemo(() => {
-    const list = data?.limit_up_ladder || [];
-    if (!list.length) return 0;
-    return Math.max(...list.map((x) => x.consecutive_boards || 1));
-  }, [data]);
+  const maxBoardHeight = ecoStats.topDragon?.consecutive_boards || 0;
 
   return (
     <div className="space-y-3">
@@ -69,7 +116,7 @@ export function MarketDepthView({
         <div className="flex flex-wrap items-center gap-3">
           <div className="flex items-center gap-1.5">
             <Layers className="w-4 h-4 text-sky-400" />
-            <h2 className="text-sm font-semibold text-slate-100">市场深度与短线生态</h2>
+            <h2 className="text-sm font-semibold text-slate-100">市场深度与短线打板生态</h2>
           </div>
           {data && (
             <div className="flex flex-wrap items-center gap-2 text-[11px] font-mono tabular-nums">
@@ -77,13 +124,10 @@ export function MarketDepthView({
                 交易日 {data.trade_date}
               </span>
               <span className="px-2 py-0.5 rounded bg-amber-500/15 border border-amber-500/30 text-amber-300">
-                最高连板 {maxBoardHeight}板
+                空间高度 {maxBoardHeight}板
               </span>
               <span className="px-2 py-0.5 rounded bg-terminal-bg border border-terminal-border text-slate-300">
-                涨停梯队 {data.limit_up_ladder.length} 只
-              </span>
-              <span className="px-2 py-0.5 rounded bg-terminal-bg border border-terminal-border text-slate-300">
-                炸板池 {data.broken_pool.length} / 跌停池 {data.limit_down_pool.length}
+                总封单 {formatAmountCN(ecoStats.totalSealAmount)}
               </span>
               <span
                 className={`px-1.5 py-0.5 rounded border text-[10px] ${
@@ -111,6 +155,93 @@ export function MarketDepthView({
           刷新盘面深度
         </button>
       </div>
+
+      {/* Short-Term Money-Making Effect & Promotion KPI Strip */}
+      {data && (
+        <div className="grid grid-cols-2 lg:grid-cols-4 gap-2.5 tabular-nums">
+          <div className="panel px-3 py-2.5">
+            <div className="text-[11px] text-terminal-muted flex items-center justify-between">
+              <span>打板封板成功率</span>
+              <Zap className="w-3.5 h-3.5 text-amber-400" />
+            </div>
+            <div className="mt-1 flex items-baseline gap-2">
+              <span
+                className={`font-mono text-lg font-bold ${
+                  ecoStats.sealSuccessRate >= 72
+                    ? "text-rose-400"
+                    : ecoStats.sealSuccessRate >= 58
+                    ? "text-amber-300"
+                    : "text-emerald-400"
+                }`}
+              >
+                {ecoStats.sealSuccessRate.toFixed(1)}%
+              </span>
+              <span className="text-[11px] text-terminal-muted font-mono">
+                成{data.limit_up_ladder.length} / 炸{data.broken_pool.length}
+              </span>
+            </div>
+          </div>
+
+          <div className="panel px-3 py-2.5">
+            <div className="text-[11px] text-terminal-muted">连板梯队结构 (连板占比 {ecoStats.multiBoardRatio.toFixed(0)}%)</div>
+            <div className="mt-1.5 flex items-center gap-1.5 text-xs font-mono">
+              <span className="px-1.5 py-0.5 rounded bg-terminal-bg border border-terminal-border text-slate-300">
+                首板 {ecoStats.firstCount}
+              </span>
+              <span className="text-slate-600">→</span>
+              <span className="px-1.5 py-0.5 rounded bg-sky-500/15 border border-sky-500/30 text-sky-300">
+                2板 {ecoStats.secondCount}
+              </span>
+              <span className="text-slate-600">→</span>
+              <span className="px-1.5 py-0.5 rounded bg-amber-500/15 border border-amber-500/30 text-amber-300">
+                3板+ {ecoStats.thirdCount + ecoStats.highCount}
+              </span>
+            </div>
+          </div>
+
+          <div className="panel px-3 py-2.5">
+            <div className="text-[11px] text-terminal-muted flex items-center justify-between">
+              <span>全市场最高空间龙头</span>
+              <Award className="w-3.5 h-3.5 text-amber-400" />
+            </div>
+            {ecoStats.topDragon ? (
+              <button
+                type="button"
+                onClick={() => onSelectStock(ecoStats.topDragon!.symbol)}
+                className="mt-1 flex items-center justify-between w-full text-left hover:text-sky-300 transition"
+              >
+                <div>
+                  <span className="text-sm font-bold text-slate-100">{ecoStats.topDragon.name}</span>
+                  <span className="ml-1.5 font-mono text-[11px] text-sky-400">{ecoStats.topDragon.symbol}</span>
+                </div>
+                <span className="px-2 py-0.5 rounded bg-amber-500/20 border border-amber-500/40 text-amber-300 font-mono text-xs font-bold">
+                  {ecoStats.topDragon.consecutive_boards}连板
+                </span>
+              </button>
+            ) : (
+              <div className="mt-1 text-xs text-terminal-muted">暂无连板股</div>
+            )}
+          </div>
+
+          <div className="panel px-3 py-2.5">
+            <div className="text-[11px] text-terminal-muted">涨停主线方向 TOP3（最强抱团）</div>
+            <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
+              {ecoStats.hotThemes.length === 0 ? (
+                <span className="text-xs text-terminal-muted">分散轮动</span>
+              ) : (
+                ecoStats.hotThemes.map((th) => (
+                  <span
+                    key={th.name}
+                    className="px-2 py-0.5 rounded bg-rose-500/15 border border-rose-500/30 text-rose-200 text-[11px] font-medium"
+                  >
+                    {th.name} ({th.count})
+                  </span>
+                ))
+              )}
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* Main Grid: Left Sector Rankings + Right Limit-Up Ladder & Pools */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-3">
@@ -230,12 +361,32 @@ export function MarketDepthView({
         <div className="lg:col-span-7 space-y-3">
           {/* Limit-Up Ladder */}
           <section className="panel">
-            <div className="px-3 py-2 border-b border-terminal-border flex items-center justify-between">
+            <div className="px-3 py-2 border-b border-terminal-border flex flex-wrap items-center justify-between gap-2">
               <div className="flex items-center gap-1.5">
                 <Flame className="w-3.5 h-3.5 text-amber-400" />
                 <h3 className="text-xs font-semibold text-slate-200">连板涨停梯队（点击标的跳回主看板）</h3>
               </div>
-              <span className="text-[11px] text-terminal-muted">按连板高度与首封时间排序</span>
+              <div className="flex items-center bg-terminal-bg border border-terminal-border rounded p-0.5 text-[10px]">
+                {(
+                  [
+                    ["all", "全部梯队"],
+                    ["multi", "连板(≥2板)"],
+                    ["high", "高标(≥3板)"],
+                    ["first", "首板挖掘"],
+                  ] as const
+                ).map(([k, lbl]) => (
+                  <button
+                    key={k}
+                    type="button"
+                    onClick={() => setBoardFilter(k)}
+                    className={`px-2 py-0.5 rounded transition ${
+                      boardFilter === k ? "bg-amber-600 text-white" : "text-slate-400 hover:text-slate-200"
+                    }`}
+                  >
+                    {lbl}
+                  </button>
+                ))}
+              </div>
             </div>
 
             <div className="p-3 space-y-3 max-h-[380px] overflow-y-auto">
@@ -247,7 +398,7 @@ export function MarketDepthView({
                 ladderGroups
                   .filter((g) => g.items.length > 0)
                   .map((group) => (
-                    <div key={group.label} className="space-y-1.5">
+                    <div key={group.key} className="space-y-1.5">
                       <div className="flex items-center justify-between text-[11px]">
                         <span className="font-semibold text-amber-300">{group.label}</span>
                         <span className="font-mono text-terminal-muted">{group.items.length} 只</span>

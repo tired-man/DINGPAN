@@ -530,12 +530,25 @@ def _job_continuous_market() -> None:
         collect_and_persist_sentiment(db, force_live=True, broadcast=True)
         try:
             from app.engines.alert_engine import evaluate_active_alerts
+            from app.engines.short_term_engine import scan_watchlist_short_term_anomalies
 
+            scan_watchlist_short_term_anomalies(db, broadcast=True)
             evaluate_active_alerts(db, broadcast=True)
         except Exception as exc:
             logger.warning("Intraday alert evaluation failed: %s", exc)
 
     _run_job_safe("continuous_news_sentiment", _task)
+
+
+def _job_short_term_radar() -> None:
+    def _task(db: Session) -> None:
+        from app.engines.alert_engine import evaluate_active_alerts
+        from app.engines.short_term_engine import scan_watchlist_short_term_anomalies
+
+        scan_watchlist_short_term_anomalies(db, broadcast=True)
+        evaluate_active_alerts(db, broadcast=True)
+
+    _run_job_safe("short_term_intraday_radar", _task)
 
 
 def _job_closing_auction() -> None:
@@ -644,6 +657,42 @@ def start_scheduler() -> Any | None:
         _job_continuous_market,
         CronTrigger(day_of_week="mon-fri", hour=14, minute="0-56/2", timezone=SHANGHAI_TZ),
         id="continuous_afternoon_14",
+        replace_existing=True,
+        max_instances=1,
+    )
+    # 9:30–11:30 & 13:00–14:56 high-frequency 30s short-term watchlist anomaly radar
+    sched.add_job(
+        _job_short_term_radar,
+        CronTrigger(day_of_week="mon-fri", hour=9, minute="30-59", second="15,45", timezone=SHANGHAI_TZ),
+        id="short_term_radar_9",
+        replace_existing=True,
+        max_instances=1,
+    )
+    sched.add_job(
+        _job_short_term_radar,
+        CronTrigger(day_of_week="mon-fri", hour=10, minute="*", second="15,45", timezone=SHANGHAI_TZ),
+        id="short_term_radar_10",
+        replace_existing=True,
+        max_instances=1,
+    )
+    sched.add_job(
+        _job_short_term_radar,
+        CronTrigger(day_of_week="mon-fri", hour=11, minute="0-30", second="15,45", timezone=SHANGHAI_TZ),
+        id="short_term_radar_11",
+        replace_existing=True,
+        max_instances=1,
+    )
+    sched.add_job(
+        _job_short_term_radar,
+        CronTrigger(day_of_week="mon-fri", hour=13, minute="*", second="15,45", timezone=SHANGHAI_TZ),
+        id="short_term_radar_13",
+        replace_existing=True,
+        max_instances=1,
+    )
+    sched.add_job(
+        _job_short_term_radar,
+        CronTrigger(day_of_week="mon-fri", hour=14, minute="0-56", second="15,45", timezone=SHANGHAI_TZ),
+        id="short_term_radar_14",
         replace_existing=True,
         max_instances=1,
     )

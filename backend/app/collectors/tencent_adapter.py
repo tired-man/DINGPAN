@@ -427,23 +427,64 @@ def parse_tencent_kline_payload(
     return bars, resolved_info
 
 
+class _PooledClientLease:
+    """Context manager leasing a shared thread-safe keep-alive httpx.Client without closing it on exit."""
+
+    def __init__(self, adapter: TencentSinaAdapter, client: httpx.Client, proxy_key: str) -> None:
+        self._adapter = adapter
+        self._client = client
+        self._proxy_key = proxy_key
+
+    def __enter__(self) -> httpx.Client:
+        return self._client
+
+    def __exit__(self, exc_type, _exc, _tb) -> bool:
+        if exc_type is not None and issubclass(exc_type, httpx.TransportError):
+            self._adapter._reset_pool(self._proxy_key)
+        return False
+
+
 class TencentSinaAdapter(MarketDataAdapter):
     """Lightweight global A-share + ETF adapter using Tencent qt/fqkline & Sina fallback."""
 
     name = "tencent"
 
     def __init__(self) -> None:
-        self.resolved_names: dict[str, dict[str, Any]] = {}
+        import threading
 
-    def _client(self, timeout: float = 4.5) -> httpx.Client:
+        self.resolved_names: dict[str, dict[str, Any]] = {}
+        self._pool_lock = threading.Lock()
+        self._pools: dict[str, httpx.Client] = {}
+
+    def _reset_pool(self, proxy_key: str) -> None:
+        with self._pool_lock:
+            old = self._pools.pop(proxy_key, None)
+        if old is not None:
+            try:
+                old.close()
+            except Exception:
+                pass
+
+    def _client(self, timeout: float = 4.5) -> _PooledClientLease:
         proxy = get_settings().data_proxy_url.strip() or None
-        return httpx.Client(
-            proxy=proxy,
-            timeout=timeout,
-            headers=_HEADERS,
-            trust_env=False,
-            follow_redirects=True,
-        )
+        proxy_key = f"{proxy or 'direct'}:{timeout:.1f}"
+        with self._pool_lock:
+            client = self._pools.get(proxy_key)
+            if client is None or client.is_closed:
+                client = httpx.Client(
+                    proxy=proxy,
+                    timeout=timeout,
+                    headers=_HEADERS,
+                    trust_env=False,
+                    follow_redirects=True,
+                    limits=httpx.Limits(
+                        max_keepalive_connections=24,
+                        max_connections=48,
+                        keepalive_expiry=30.0,
+                    ),
+                )
+                self._pools[proxy_key] = client
+        return _PooledClientLease(self, client, proxy_key)
 
     def fetch_quote(self, symbol: str) -> dict[str, Any]:
         sym = symbol.strip()

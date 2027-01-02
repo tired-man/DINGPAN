@@ -12,8 +12,10 @@ Core rules:
 from __future__ import annotations
 
 import logging
+import threading
 import time
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from datetime import date
 from typing import Any
 
@@ -45,10 +47,12 @@ OFF_HOURS_CACHE_TTL = 600.0
 
 class _TTLCache:
     def __init__(self) -> None:
+        self._lock = threading.RLock()
         self._store: dict[str, tuple[float, Any, DataSourceStatus]] = {}
 
     def get(self, key: str, allow_stale: bool = False) -> tuple[Any, DataSourceStatus] | None:
-        entry = self._store.get(key)
+        with self._lock:
+            entry = self._store.get(key)
         if not entry:
             return None
         expires_at, val, src = entry
@@ -57,10 +61,37 @@ class _TTLCache:
         return None
 
     def set(self, key: str, value: Any, ttl: float, status: DataSourceStatus) -> None:
-        self._store[key] = (time.monotonic() + ttl, value, status)
+        with self._lock:
+            if len(self._store) > 1500:
+                now = time.monotonic()
+                expired = [k for k, (exp, _, _) in self._store.items() if exp < now]
+                for k in expired[:500]:
+                    self._store.pop(k, None)
+            self._store[key] = (time.monotonic() + ttl, value, status)
 
     def clear(self) -> None:
-        self._store.clear()
+        with self._lock:
+            self._store.clear()
+
+
+class _KeyedSingleflight:
+    """Coalesce concurrent cache misses on the exact same cache_key so upstream is called once."""
+
+    def __init__(self) -> None:
+        self._guard = threading.Lock()
+        self._locks: dict[str, threading.Lock] = {}
+
+    def lock_for(self, key: str) -> threading.Lock:
+        with self._guard:
+            if len(self._locks) > 512:
+                unlocked = [k for k, lk in self._locks.items() if not lk.locked()]
+                for k in unlocked[:256]:
+                    self._locks.pop(k, None)
+            lk = self._locks.get(key)
+            if lk is None:
+                lk = threading.Lock()
+                self._locks[key] = lk
+            return lk
 
 
 class DataCollectorManager:
@@ -75,6 +106,8 @@ class DataCollectorManager:
         self.mock = MockMarketAdapter()
         self.breaker = CircuitBreaker(failure_threshold=2, cooldown_seconds=120.0)
         self.cache = _TTLCache()
+        self._singleflight = _KeyedSingleflight()
+        self.executor = ThreadPoolExecutor(max_workers=8, thread_name_prefix="dingpan-io")
 
     def _ordered_providers(
         self, candidates: list[tuple[str, Callable[[], Any]]]
@@ -112,12 +145,7 @@ class DataCollectorManager:
         force_live: bool = False,
         db_cache_fn=None,
     ) -> tuple[Any, DataSourceStatus]:
-        settings = get_settings()
-        mode = settings.data_mode
-        active_window = is_active_market_window()
-        eff_ttl = ttl if active_window else max(ttl, OFF_HOURS_CACHE_TTL)
-
-        # 1. Fresh memory cache hit (unless force_live)
+        # 1. Lock-free fast path on fresh memory cache hit
         if not force_live:
             cached = self.cache.get(cache_key, allow_stale=False)
             if cached is not None:
@@ -125,71 +153,86 @@ class DataCollectorManager:
                 effective: DataSourceStatus = "Mock" if orig_status == "Mock" else "Cached"
                 return val, effective
 
-        # 2. Outside trading hours in `auto` mode: prefer any non-Mock stale cache or non-Mock DB cache first
-        if mode == "auto" and not force_live and not active_window:
+        # Coalesce concurrent identical cache misses via Singleflight per-key lock
+        key_lock = self._singleflight.lock_for(cache_key)
+        with key_lock:
+            if not force_live:
+                cached = self.cache.get(cache_key, allow_stale=False)
+                if cached is not None:
+                    val, orig_status = cached
+                    effective = "Mock" if orig_status == "Mock" else "Cached"
+                    return val, effective
+
+            settings = get_settings()
+            mode = settings.data_mode
+            active_window = is_active_market_window()
+            eff_ttl = ttl if active_window else max(ttl, OFF_HOURS_CACHE_TTL)
+
+            # 2. Outside trading hours in `auto` mode: prefer any non-Mock stale cache or non-Mock DB cache first
+            if mode == "auto" and not force_live and not active_window:
+                stale = self.cache.get(cache_key, allow_stale=True)
+                if stale is not None and stale[1] != "Mock":
+                    self.cache.set(cache_key, stale[0], ttl=OFF_HOURS_CACHE_TTL, status="Cached")
+                    runtime_state.mark_data_status("Cached", provider="cache", endpoint=endpoint_key)
+                    return stale[0], "Cached"
+                if db_cache_fn is not None:
+                    try:
+                        db_val = db_cache_fn()
+                        if db_val:
+                            self.cache.set(cache_key, db_val, ttl=OFF_HOURS_CACHE_TTL, status="Cached")
+                            runtime_state.mark_data_status("Cached", provider="database", endpoint=endpoint_key)
+                            return db_val, "Cached"
+                    except Exception:
+                        pass
+
+            # 3. Try live provider chain (active window, live/force_live, OR cold cache miss off-hours!)
+            ordered = self._ordered_providers(providers)
+            if mode != "mock" and ordered:
+                last_exc: Exception | None = None
+                for prov_name, fn in ordered:
+                    cb_key = f"{prov_name}:{endpoint_key}"
+                    if not force_live and self.breaker.is_open(cb_key):
+                        continue
+                    try:
+                        data = fn()
+                        self.breaker.record_success(cb_key)
+                        self.cache.set(cache_key, data, ttl=eff_ttl, status="Live")
+                        runtime_state.mark_data_status("Live", provider=prov_name, error=None, endpoint=endpoint_key)
+                        return data, "Live"
+                    except NotImplementedError:
+                        continue
+                    except Exception as exc:
+                        last_exc = exc
+                        self.breaker.record_failure(cb_key)
+                        logger.warning(
+                            "Live collector '%s' degraded (%s): %s",
+                            cb_key,
+                            type(exc).__name__,
+                            exc,
+                        )
+                if last_exc is not None:
+                    runtime_state.mark_data_status("Cached", error=f"{endpoint_key}: {last_exc}", endpoint=endpoint_key)
+
+            # 4. Degrade to stale memory cache (non-Mock preferred) -> non-Mock DB cache -> structured Mock
             stale = self.cache.get(cache_key, allow_stale=True)
             if stale is not None and stale[1] != "Mock":
-                self.cache.set(cache_key, stale[0], ttl=OFF_HOURS_CACHE_TTL, status="Cached")
                 runtime_state.mark_data_status("Cached", provider="cache", endpoint=endpoint_key)
                 return stale[0], "Cached"
+
             if db_cache_fn is not None:
                 try:
                     db_val = db_cache_fn()
                     if db_val:
-                        self.cache.set(cache_key, db_val, ttl=OFF_HOURS_CACHE_TTL, status="Cached")
+                        self.cache.set(cache_key, db_val, ttl=180.0, status="Cached")
                         runtime_state.mark_data_status("Cached", provider="database", endpoint=endpoint_key)
                         return db_val, "Cached"
                 except Exception:
                     pass
 
-        # 3. Try live provider chain (active window, live/force_live, OR cold cache miss off-hours!)
-        ordered = self._ordered_providers(providers)
-        if mode != "mock" and ordered:
-            last_exc: Exception | None = None
-            for prov_name, fn in ordered:
-                cb_key = f"{prov_name}:{endpoint_key}"
-                if not force_live and self.breaker.is_open(cb_key):
-                    continue
-                try:
-                    data = fn()
-                    self.breaker.record_success(cb_key)
-                    self.cache.set(cache_key, data, ttl=eff_ttl, status="Live")
-                    runtime_state.mark_data_status("Live", provider=prov_name, error=None, endpoint=endpoint_key)
-                    return data, "Live"
-                except NotImplementedError:
-                    continue
-                except Exception as exc:
-                    last_exc = exc
-                    self.breaker.record_failure(cb_key)
-                    logger.warning(
-                        "Live collector '%s' degraded (%s): %s",
-                        cb_key,
-                        type(exc).__name__,
-                        exc,
-                    )
-            if last_exc is not None:
-                runtime_state.mark_data_status("Cached", error=f"{endpoint_key}: {last_exc}", endpoint=endpoint_key)
-
-        # 4. Degrade to stale memory cache (non-Mock preferred) -> non-Mock DB cache -> structured Mock
-        stale = self.cache.get(cache_key, allow_stale=True)
-        if stale is not None and stale[1] != "Mock":
-            runtime_state.mark_data_status("Cached", provider="cache", endpoint=endpoint_key)
-            return stale[0], "Cached"
-
-        if db_cache_fn is not None:
-            try:
-                db_val = db_cache_fn()
-                if db_val:
-                    self.cache.set(cache_key, db_val, ttl=180.0, status="Cached")
-                    runtime_state.mark_data_status("Cached", provider="database", endpoint=endpoint_key)
-                    return db_val, "Cached"
-            except Exception:
-                pass
-
-        mock_data = mock_fn()
-        self.cache.set(cache_key, mock_data, ttl=min(ttl, 45.0), status="Mock")
-        runtime_state.mark_data_status("Mock", provider="mock", endpoint=endpoint_key)
-        return mock_data, "Mock"
+            mock_data = mock_fn()
+            self.cache.set(cache_key, mock_data, ttl=min(ttl, 45.0), status="Mock")
+            runtime_state.mark_data_status("Mock", provider="mock", endpoint=endpoint_key)
+            return mock_data, "Mock"
 
     def resolve_stock_info(
         self, symbol: str, db: Session | None = None, allow_live: bool = True
@@ -439,6 +482,25 @@ class DataCollectorManager:
             ttl=5.0,
             force_live=force_live,
         )
+
+    def get_realtime_snapshot(
+        self, symbol: str, force_live: bool = False
+    ) -> tuple[dict[str, Any], DataSourceStatus, dict[str, Any], DataSourceStatus]:
+        """Fetch intraday 1-min chart + 5-level order book in one coalesced/parallel operation."""
+        sym = symbol.strip()
+        min_payload, min_status = self.get_intraday_minute(sym, force_live=force_live)
+        embedded_q = min_payload.get("quote") if isinstance(min_payload, dict) else None
+        if (
+            isinstance(embedded_q, dict)
+            and float(embedded_q.get("price") or 0.0) > 0
+            and embedded_q.get("bids")
+        ):
+            # Tencent minute/query already includes the full 5-level quote + ticks -> zero extra HTTP call!
+            self.cache.set(f"orderbook:{sym}", embedded_q, ttl=5.0, status=min_status)
+            return min_payload, min_status, embedded_q, min_status
+
+        book_payload, book_status = self.get_order_book(sym, force_live=force_live)
+        return min_payload, min_status, book_payload, book_status
 
     def get_batch_quotes(
         self, symbols: list[str], force_live: bool = False

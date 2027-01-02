@@ -39,8 +39,12 @@ def market_overview(
     db: Session = Depends(get_db),
 ) -> dict:
     """Global top bar data: major indices, market amount, sentiment temperature & cycle, data status."""
-    indices, idx_status = collector_manager.get_indices(force_live=force_refresh)
+    # Pre-fetch indices in background thread while sentiment breadth runs on main session
+    fut_idx = collector_manager.executor.submit(
+        collector_manager.get_indices, force_refresh
+    )
     sentiment = collect_and_persist_sentiment(db, force_live=force_refresh)
+    indices, idx_status = fut_idx.result()
     now_cst = now_shanghai()
     phase = get_trading_phase(now_cst)
 
@@ -94,6 +98,67 @@ def market_sentiment_history(
         for r in reversed(rows)
     ]
     return {"latest": latest, "history": history}
+
+
+@router.get("/snapshot/{symbol}")
+def stock_realtime_snapshot(
+    symbol: str,
+    force_refresh: bool = False,
+    db: Session = Depends(get_db),
+) -> dict:
+    """Bundled low-latency intraday snapshot: 1-min chart + 5-level order book + board limit/seal metrics + short-term signals."""
+    from app.engines.short_term_engine import (
+        DEFAULT_SENTINEL_CONFIG,
+        short_term_tracker,
+    )
+
+    ensure_stock_directory_seeded(db)
+    sym = symbol.strip()
+    min_payload, min_status, book, book_status = collector_manager.get_realtime_snapshot(
+        sym, force_live=force_refresh
+    )
+    q_name = str(book.get("name") or (min_payload.get("quote") or {}).get("name") or "").strip()
+    if book_status != "Mock" and q_name and q_name != sym:
+        info = upsert_stock_directory_entry(db, sym, q_name, book.get("market"))
+    else:
+        info = collector_manager.resolve_stock_info(sym, db=db, allow_live=True)
+
+    points = min_payload.get("points", [])
+    enriched_book = {**book, "symbol": sym, "name": info["name"]}
+    board_metrics, live_signals = short_term_tracker.evaluate_quote(
+        enriched_book,
+        DEFAULT_SENTINEL_CONFIG,
+        minute_points=points,
+        respect_cooldown=False,
+    )
+    now_str = now_shanghai().strftime("%H:%M:%S")
+    td_str = min_payload.get("trade_date") or now_shanghai().date().isoformat()
+
+    return {
+        "stock": info,
+        "trade_date": td_str,
+        "updated_at": now_str,
+        "data_status": min_status,
+        "minute": {
+            "stock": info,
+            "trade_date": td_str,
+            "pre_close": min_payload.get("pre_close", 0.0),
+            "points": points,
+            "quote": enriched_book,
+            "data_status": min_status,
+            "provider": min_payload.get("data_source", "unknown"),
+            "updated_at": now_str,
+        },
+        "orderbook": {
+            "stock": info,
+            "data_status": book_status,
+            "provider": book.get("data_source", "unknown"),
+            "updated_at": now_str,
+            "book": enriched_book,
+        },
+        "board_metrics": board_metrics,
+        "live_signals": live_signals,
+    }
 
 
 @router.get("/minute/{symbol}")
@@ -186,12 +251,23 @@ def stock_kline_with_technicals(
     period: str = Query(default="daily", pattern="^(5m|15m|30m|60m|daily|weekly|monthly)$"),
     adjust: str = Query(default="qfq", pattern="^(qfq|hfq|none)$"),
     count: int = Query(default=120, ge=20, le=300),
+    include_flow: bool = True,
     force_refresh: bool = False,
     db: Session = Depends(get_db),
 ) -> dict:
     """Return K-line bars enriched with MA/BOLL/MACD/RSI/KDJ, pattern signals, key levels & news markers."""
     ensure_stock_directory_seeded(db)
     sym = symbol.strip()
+    is_min_period = period in {"5m", "15m", "30m", "60m"}
+
+    # Run capital flow fetch concurrently only when requested (skip slow flow calls on minute K-lines unless cached)
+    fut_flow = None
+    cached_flow = collector_manager.cache.get(f"flow:{sym}", allow_stale=True)
+    if include_flow and (not is_min_period or cached_flow is not None):
+        fut_flow = collector_manager.executor.submit(
+            collector_manager.get_capital_flow, sym, force_refresh
+        )
+
     bars, status = collector_manager.get_kline(
         sym, period=period, count=count, adjust=adjust, force_live=force_refresh
     )
@@ -204,7 +280,13 @@ def stock_kline_with_technicals(
         info = collector_manager.resolve_stock_info(sym, db=db, allow_live=True)
 
     tech = compute_technical_analysis(bars, price_precision=price_precision_for_symbol(sym))
-    flow, flow_status = collector_manager.get_capital_flow(sym, force_live=force_refresh)
+    if fut_flow is not None:
+        flow, flow_status = fut_flow.result()
+    elif cached_flow is not None:
+        flow, flow_status = cached_flow
+    else:
+        flow = {"main_net_inflow": 0.0, "main_net_ratio": 0.0, "five_day_net_inflow": 0.0}
+        flow_status = "Cached"
 
     # Find related news markers matching symbol or name for K-line event annotations
     event_markers: list[dict] = []

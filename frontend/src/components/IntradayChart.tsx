@@ -1,6 +1,6 @@
 "use client";
 
-import { useMemo } from "react";
+import { memo, useMemo } from "react";
 import type { EChartsOption } from "echarts";
 import { EChartBox } from "@/components/charts/EChartBox";
 import { formatAmountCN, getMarketPalette } from "@/lib/colors";
@@ -12,7 +12,7 @@ interface IntradayChartProps {
   colorScheme: ColorSchemeMode;
 }
 
-export function IntradayChart({ data, loading, colorScheme }: IntradayChartProps) {
+export const IntradayChart = memo(function IntradayChart({ data, loading, colorScheme }: IntradayChartProps) {
   const palette = getMarketPalette(colorScheme);
   const prec = data?.stock.price_precision ?? (data?.stock.asset_type === "etf" ? 3 : 2);
 
@@ -230,8 +230,8 @@ export function IntradayChart({ data, loading, colorScheme }: IntradayChartProps
           暂无当日分时走势数据
         </div>
       ) : (
-        <EChartBox option={option} height={410} />
+        <EChartBox option={option} height={410} resetKey={data?.stock.symbol} />
       )}
     </div>
   );
-}
+});

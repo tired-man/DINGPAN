@@ -2,18 +2,31 @@
 
 import { useEffect, useMemo, useRef, useState } from "react";
 import type { EChartsOption } from "echarts";
-import { AlertTriangle, BellPlus, PanelRightClose, PanelRightOpen, Radio, Star, TrendingDown, TrendingUp } from "lucide-react";
+import {
+  AlertTriangle,
+  BellPlus,
+  PanelRightClose,
+  PanelRightOpen,
+  Radio,
+  ShieldAlert,
+  Star,
+  TrendingDown,
+  TrendingUp,
+  Zap,
+} from "lucide-react";
 import { IntradayChart } from "@/components/IntradayChart";
 import { OrderBookPanel } from "@/components/OrderBookPanel";
 import { EChartBox } from "@/components/charts/EChartBox";
 import { changeTextClass, formatAmountCN, formatPct, getMarketPalette } from "@/lib/colors";
 import type {
   AdjustMode,
+  BoardMetrics,
   ChartPeriod,
   ColorSchemeMode,
   KLineResponse,
   MinuteResponse,
   OrderBookResponse,
+  ShortTermLiveSignal,
   SubIndicator,
 } from "@/lib/types";
 
@@ -21,6 +34,8 @@ interface KLineChartProps {
   data: KLineResponse | null;
   minuteData: MinuteResponse | null;
   orderBook: OrderBookResponse | null;
+  boardMetrics?: BoardMetrics | null;
+  liveSignals?: ShortTermLiveSignal[];
   loading: boolean;
   minuteLoading: boolean;
   period: ChartPeriod;
@@ -71,6 +86,8 @@ export function KLineChart({
   data,
   minuteData,
   orderBook,
+  boardMetrics,
+  liveSignals,
   loading,
   minuteLoading,
   period,
@@ -439,6 +456,52 @@ export function KLineChart({
   const flow = data?.capital_flow;
   const activeDataStatus = isMinuteMode ? minuteData?.data_status : data?.data_status;
 
+  // Compute or use server-supplied short-term board metrics & risk/reward ratio
+  const effPreClose =
+    boardMetrics?.pre_close ||
+    liveQuote?.pre_close ||
+    minuteData?.pre_close ||
+    latest?.pre_close ||
+    0;
+  const effLimPct = boardMetrics?.limit_pct ?? stockInfo?.limit_pct ?? 10;
+  const effLimitUp =
+    boardMetrics?.limit_up_price ??
+    (effPreClose > 0 ? Number((effPreClose * (1 + effLimPct / 100)).toFixed(prec)) : null);
+  const effLimitDown =
+    boardMetrics?.limit_down_price ??
+    (effPreClose > 0 ? Number((effPreClose * (1 - effLimPct / 100)).toFixed(prec)) : null);
+  const distToLu =
+    boardMetrics?.dist_to_limit_up_pct ??
+    (effLimitUp && effPreClose > 0 && displayPrice
+      ? Math.max(0, Number((((effLimitUp - displayPrice) / effPreClose) * 100).toFixed(2)))
+      : null);
+  const lastMinPt = minuteData?.points?.length
+    ? minuteData.points[minuteData.points.length - 1]
+    : null;
+  const effVwap = boardMetrics?.vwap ?? lastMinPt?.avg_price ?? null;
+  const effVwapDev =
+    boardMetrics?.vwap_dev_pct ??
+    (effVwap && effVwap > 0 && displayPrice
+      ? Number((((displayPrice / effVwap - 1) * 100)).toFixed(2))
+      : 0);
+  const effFloatMv = boardMetrics?.float_mv || liveQuote?.float_mv || 0;
+  const sealAmt = boardMetrics?.seal_amount ?? 0;
+  const sealRatio = boardMetrics?.seal_to_amount_ratio ?? 0;
+  const isAtLu = boardMetrics?.is_limit_up ?? Boolean(effLimitUp && displayPrice && displayPrice >= effLimitUp - minMove * 0.5);
+  const isBroken = boardMetrics?.is_broken_board ?? false;
+
+  // Risk / Reward calculation against technical key_levels
+  const stopLevel =
+    data?.key_levels?.invalidation_level ?? data?.key_levels?.support_levels?.[0] ?? null;
+  const targetLevel = data?.key_levels?.resistance_levels?.[0] ?? effLimitUp ?? null;
+  const rrRatio = useMemo(() => {
+    if (!displayPrice || !stopLevel || !targetLevel) return null;
+    const risk = displayPrice - stopLevel;
+    const reward = targetLevel - displayPrice;
+    if (risk <= 0 || reward <= 0) return null;
+    return (reward / risk).toFixed(2);
+  }, [displayPrice, stopLevel, targetLevel]);
+
   return (
     <section className="panel flex flex-col overflow-hidden">
       {/* Stock Header */}
@@ -482,10 +545,10 @@ export function KLineChart({
               type="button"
               onClick={onOpenAlertForSymbol}
               className="px-2 py-1 rounded bg-terminal-bg hover:bg-terminal-hover border border-terminal-border text-amber-300 text-xs inline-flex items-center gap-1"
-              title="为当前标的设置盘中价格/涨跌幅告警"
+              title="为当前标的设置盘中价格/短线打板告警 (Alt+A)"
             >
               <BellPlus className="w-3.5 h-3.5" />
-              <span className="hidden xl:inline">设告警</span>
+              <span className="hidden xl:inline">短线提醒</span>
             </button>
           )}
           {!inWatchlist ? (
@@ -512,6 +575,91 @@ export function KLineChart({
             </button>
           )}
         </div>
+      </div>
+
+      {/* Short-Term Intraday Board, Seal, VWAP & R:R Combat Strip */}
+      <div className="px-3.5 py-1.5 border-b border-[#18212d] bg-[#090e15] flex flex-wrap items-center justify-between gap-2 text-[11px] font-mono tabular-nums">
+        <div className="flex flex-wrap items-center gap-3">
+          {effLimitUp !== null && (
+            <span>
+              <span className="text-terminal-muted">涨停 </span>
+              <span className={`font-semibold ${palette.upText}`}>{effLimitUp.toFixed(prec)}</span>
+            </span>
+          )}
+          {effLimitDown !== null && (
+            <span>
+              <span className="text-terminal-muted">跌停 </span>
+              <span className={`font-semibold ${palette.downText}`}>{effLimitDown.toFixed(prec)}</span>
+            </span>
+          )}
+
+          {isAtLu && sealAmt > 0 ? (
+            <span className="px-1.5 py-0.5 rounded bg-amber-500/20 border border-amber-500/40 text-amber-300 font-semibold">
+              封单 {formatAmountCN(sealAmt)} (封成比 {sealRatio.toFixed(1)}%)
+            </span>
+          ) : isBroken ? (
+            <span className="px-1.5 py-0.5 rounded bg-amber-500/15 border border-amber-500/40 text-amber-300">
+              ⚠️ 当日摸板炸板
+            </span>
+          ) : distToLu !== null && distToLu <= 2.2 ? (
+            <span className={`px-1.5 py-0.5 rounded border font-semibold ${palette.upBg} ${palette.upText} ${palette.upBorder}`}>
+              🔥 距涨停仅 {distToLu.toFixed(2)}%
+            </span>
+          ) : distToLu !== null ? (
+            <span className="text-slate-400">
+              距板 <span className="text-slate-200">{distToLu.toFixed(2)}%</span>
+            </span>
+          ) : null}
+
+          {effVwap !== null && effVwap > 0 && (
+            <span>
+              <span className="text-terminal-muted">均价 </span>
+              <span className="text-amber-300">{effVwap.toFixed(prec)}</span>
+              <span className={`ml-1 ${changeTextClass(effVwapDev, colorScheme)}`}>
+                ({effVwapDev >= 0 ? "水上+" : "水下"}
+                {effVwapDev.toFixed(2)}%)
+              </span>
+            </span>
+          )}
+
+          {effFloatMv > 0 && (
+            <span className="hidden md:inline text-slate-400">
+              流通 <span className="text-slate-200">{effFloatMv.toFixed(1)}亿</span>
+            </span>
+          )}
+
+          {rrRatio && (
+            <span
+              className="hidden sm:inline text-slate-400"
+              title={`参考阻力 ${targetLevel?.toFixed(prec)} / 止损失效位 ${stopLevel?.toFixed(prec)}`}
+            >
+              盈亏比 <span className="text-sky-300 font-semibold">{rrRatio}:1</span>
+            </span>
+          )}
+        </div>
+
+        {/* Live Short-Term Signal Pills on Current Stock */}
+        {liveSignals && liveSignals.length > 0 && (
+          <div className="flex flex-wrap items-center gap-1">
+            {liveSignals.slice(0, 3).map((sig) => {
+              const isDanger = sig.tone === "danger" || sig.direction === "bearish";
+              return (
+                <span
+                  key={sig.alert_type}
+                  title={sig.message}
+                  className={`px-1.5 py-0.5 rounded border text-[10px] font-sans font-semibold inline-flex items-center gap-0.5 ${
+                    isDanger
+                      ? `${palette.downBg} ${palette.downText} ${palette.downBorder}`
+                      : `${palette.upBg} ${palette.upText} ${palette.upBorder}`
+                  }`}
+                >
+                  {isDanger ? <ShieldAlert className="w-2.5 h-2.5" /> : <Zap className="w-2.5 h-2.5" />}
+                  {sig.label}
+                </span>
+              );
+            })}
+          </div>
+        )}
       </div>
 
       {/* Period, Adjust, Auto-Refresh & Overlay Toolbar */}

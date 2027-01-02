@@ -35,6 +35,9 @@ def create_db_engine(database_url: str | None = None) -> Engine:
             cursor = dbapi_connection.cursor()
             cursor.execute("PRAGMA journal_mode=WAL;")
             cursor.execute("PRAGMA synchronous=NORMAL;")
+            cursor.execute("PRAGMA temp_store=MEMORY;")
+            cursor.execute("PRAGMA cache_size=-32000;")
+            cursor.execute("PRAGMA mmap_size=134217728;")
             cursor.execute("PRAGMA foreign_keys=ON;")
             cursor.close()
     elif url.startswith("postgresql"):

@@ -345,9 +345,14 @@ export function TopStatusBar({
                 id="stock-quick-search"
                 type="search"
                 value={query}
-                onChange={(e) => setQuery(e.target.value)}
+                onChange={(e) => setQuery(e.target.value.replace(/^\/+/, ""))}
                 onFocus={() => results.length > 0 && setOpenSearch(true)}
                 onKeyDown={(e) => {
+                  if (e.key === "Escape") {
+                    setOpenSearch(false);
+                    (e.currentTarget as HTMLInputElement).blur();
+                    return;
+                  }
                   if (e.key === "Enter" && query.trim()) {
                     const m = query.trim().match(/\d{6}/);
                     if (m) {
@@ -361,8 +366,9 @@ export function TopStatusBar({
                     }
                   }
                 }}
-                placeholder="搜代码/ETF/简称 (如 588710)"
-                className="bg-transparent text-xs text-slate-100 placeholder-slate-500 w-44 focus:outline-none"
+                placeholder="搜代码/简称 (/快搜 · ↑↓切股)"
+                title="快捷键：按 / 聚焦快搜，↑ / ↓ 极速切换自选股，Alt+1 分时，Alt+2 日线，Alt+A 短线提醒"
+                className="bg-transparent text-xs text-slate-100 placeholder-slate-500 w-48 focus:outline-none"
               />
             </div>
 

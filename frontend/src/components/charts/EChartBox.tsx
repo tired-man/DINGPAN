@@ -1,28 +1,67 @@
 "use client";
 
 import { useEffect, useRef } from "react";
-import type { ECharts, EChartsOption } from "echarts";
+import type { EChartsOption } from "echarts";
+import type { EChartsType } from "echarts/core";
 
 interface EChartBoxProps {
   option: EChartsOption;
   className?: string;
   height?: number | string;
+  /** When changed, forces a clean notMerge replace; otherwise performs flicker-free incremental diff update. */
+  resetKey?: string;
 }
 
-export function EChartBox({ option, className = "", height = 220 }: EChartBoxProps) {
+let _echartsCorePromise: Promise<typeof import("echarts/core")> | null = null;
+
+function loadModularECharts(): Promise<typeof import("echarts/core")> {
+  if (!_echartsCorePromise) {
+    _echartsCorePromise = Promise.all([
+      import("echarts/core"),
+      import("echarts/charts"),
+      import("echarts/components"),
+      import("echarts/renderers"),
+    ]).then(([core, charts, comps, renderers]) => {
+      core.use([
+        charts.LineChart,
+        charts.BarChart,
+        charts.GaugeChart,
+        charts.RadarChart,
+        comps.GridComponent,
+        comps.TooltipComponent,
+        comps.LegendComponent,
+        comps.MarkLineComponent,
+        comps.MarkPointComponent,
+        comps.RadarComponent,
+        comps.AxisPointerComponent,
+        renderers.CanvasRenderer,
+      ]);
+      return core;
+    });
+  }
+  return _echartsCorePromise;
+}
+
+export function EChartBox({
+  option,
+  className = "",
+  height = 220,
+  resetKey,
+}: EChartBoxProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
-  const chartRef = useRef<ECharts | null>(null);
+  const chartRef = useRef<EChartsType | null>(null);
+  const prevResetKeyRef = useRef<string | undefined>(resetKey);
 
   useEffect(() => {
     let disposed = false;
     let ro: ResizeObserver | null = null;
 
     async function mount() {
-      const echarts = await import("echarts");
+      const echarts = await loadModularECharts();
       if (disposed || !containerRef.current) return;
       const instance = echarts.init(containerRef.current, undefined, { renderer: "canvas" });
       chartRef.current = instance;
-      instance.setOption(option, true);
+      instance.setOption(option as Parameters<EChartsType["setOption"]>[0], true);
 
       ro = new ResizeObserver(() => {
         if (!disposed) {
@@ -44,10 +83,18 @@ export function EChartBox({ option, className = "", height = 220 }: EChartBoxPro
   }, []);
 
   useEffect(() => {
-    if (chartRef.current) {
-      chartRef.current.setOption(option, true);
+    if (!chartRef.current) return;
+    const keyChanged = prevResetKeyRef.current !== resetKey;
+    prevResetKeyRef.current = resetKey;
+    if (keyChanged || resetKey === undefined) {
+      chartRef.current.setOption(option as Parameters<EChartsType["setOption"]>[0], true);
+    } else {
+      chartRef.current.setOption(option as Parameters<EChartsType["setOption"]>[0], {
+        notMerge: false,
+        lazyUpdate: true,
+      });
     }
-  }, [option]);
+  }, [option, resetKey]);
 
   return (
     <div

@@ -7,13 +7,17 @@ import {
   Sparkles,
   Star,
   Trash2,
+  Zap,
 } from "lucide-react";
 import { KLineChart } from "@/components/KLineChart";
+import { ShortTermRadarPanel } from "@/components/ShortTermRadarPanel";
 import { StrategyPanel } from "@/components/StrategyPanel";
 import { changeTextClass, formatAmountCN, formatPct, getMarketPalette } from "@/lib/colors";
 import type {
   AdjustMode,
+  AlertEventItem,
   AnalysisResult,
+  BoardMetrics,
   ChartPeriod,
   ColorSchemeMode,
   DimensionWeights,
@@ -23,6 +27,8 @@ import type {
   OrderBookData,
   OrderBookResponse,
   ReviewNote,
+  ShortTermLiveSignal,
+  ShortTermSentinelConfig,
   StrategyPreset,
   StrategyProfileKey,
   WatchlistResponse,
@@ -37,9 +43,17 @@ interface MainWorkbenchProps {
   newsMinImpact: number;
   newsWatchlistOnly: boolean;
   onNewsFilterChange: (minImpact: number, watchlistOnly: boolean) => void;
+  shortTermEvents: AlertEventItem[];
+  sentinelConfig: ShortTermSentinelConfig | null;
+  scanningShortTerm: boolean;
+  onScanShortTerm: () => void;
+  onToggleSentinel: (enabled: boolean) => void;
+  onOpenSentinelSettings: () => void;
   klineData: KLineResponse | null;
   minuteData: MinuteResponse | null;
   orderBook: OrderBookResponse | null;
+  boardMetrics?: BoardMetrics | null;
+  liveSignals?: ShortTermLiveSignal[];
   klineLoading: boolean;
   minuteLoading: boolean;
   klinePeriod: ChartPeriod;
@@ -77,9 +91,17 @@ export function MainWorkbench({
   newsMinImpact,
   newsWatchlistOnly,
   onNewsFilterChange,
+  shortTermEvents,
+  sentinelConfig,
+  scanningShortTerm,
+  onScanShortTerm,
+  onToggleSentinel,
+  onOpenSentinelSettings,
   klineData,
   minuteData,
   orderBook,
+  boardMetrics,
+  liveSignals,
   klineLoading,
   minuteLoading,
   klinePeriod,
@@ -107,6 +129,7 @@ export function MainWorkbench({
 }: MainWorkbenchProps) {
   const [groupFilter, setGroupFilter] = useState<string>("ALL");
   const [sortBy, setSortBy] = useState<WatchlistSortKey>("default");
+  const [leftFeedTab, setLeftFeedTab] = useState<"radar" | "news">("radar");
   const palette = getMarketPalette(colorScheme);
 
   const wlItems = watchlist?.items || [];
@@ -307,95 +330,140 @@ export function MainWorkbench({
           </div>
         </section>
 
-        {/* Realtime AI News Waterfall */}
+        {/* Short-Term Intraday Radar + Realtime AI News Dual-Tab Panel */}
         <section className="panel flex flex-col overflow-hidden flex-1">
-          <div className="panel-header px-3 py-2 flex items-center justify-between gap-2">
-            <div className="flex items-center gap-1.5">
-              <Newspaper className="w-3.5 h-3.5 text-sky-400" />
-              <h2 className="text-xs font-semibold text-slate-100">实时 AI 快讯流</h2>
-            </div>
-            <div className="flex items-center gap-2 text-[11px]">
-              <select
-                aria-label="快讯影响等级过滤"
-                value={newsMinImpact}
-                onChange={(e) => onNewsFilterChange(Number(e.target.value), newsWatchlistOnly)}
-                className="bg-terminal-bg border border-terminal-border rounded px-1.5 py-0.5 text-[11px] text-slate-200"
+          <div className="panel-header px-2.5 py-2 flex items-center justify-between gap-1.5">
+            <div className="flex items-center bg-terminal-bg border border-terminal-border rounded p-0.5 text-xs">
+              <button
+                id="left-tab-short-term-radar"
+                type="button"
+                onClick={() => setLeftFeedTab("radar")}
+                className={`px-2 py-0.5 rounded font-medium inline-flex items-center gap-1 transition ${
+                  leftFeedTab === "radar"
+                    ? "bg-amber-500/20 text-amber-300 border border-amber-500/40"
+                    : "text-slate-400 hover:text-slate-200 border border-transparent"
+                }`}
               >
-                <option value={1}>全部等级</option>
-                <option value={3}>≥ 3级重要</option>
-                <option value={4}>≥ 4级重磅</option>
-              </select>
-              <label className="inline-flex items-center gap-1 text-slate-300 cursor-pointer">
-                <input
-                  type="checkbox"
-                  checked={newsWatchlistOnly}
-                  onChange={(e) => onNewsFilterChange(newsMinImpact, e.target.checked)}
-                />
-                <span>自选</span>
-              </label>
+                <Zap className="w-3 h-3 text-amber-400" />
+                短线精灵
+                {shortTermEvents.length > 0 && (
+                  <span className="px-1 rounded-full bg-amber-500/25 text-[10px] font-mono text-amber-200">
+                    {shortTermEvents.length}
+                  </span>
+                )}
+              </button>
+              <button
+                id="left-tab-ai-news"
+                type="button"
+                onClick={() => setLeftFeedTab("news")}
+                className={`px-2 py-0.5 rounded font-medium inline-flex items-center gap-1 transition ${
+                  leftFeedTab === "news"
+                    ? "bg-sky-500/20 text-sky-300 border border-sky-500/40"
+                    : "text-slate-400 hover:text-slate-200 border border-transparent"
+                }`}
+              >
+                <Newspaper className="w-3 h-3 text-sky-400" />
+                AI快讯
+              </button>
             </div>
-          </div>
 
-          <div className="max-h-[450px] overflow-y-auto divide-y divide-[#18212d]">
-            {news.length === 0 ? (
-              <div className="p-4 text-center text-xs text-terminal-muted">暂无符合筛选条件的快讯</div>
-            ) : (
-              news.map((item) => {
-                const stripe =
-                  item.sentiment === "positive"
-                    ? palette.upHex
-                    : item.sentiment === "negative"
-                    ? palette.downHex
-                    : "#475569";
-                const timeStr = item.published_at ? item.published_at.slice(11, 16) : "";
-                return (
-                  <article
-                    key={item.id}
-                    className="p-2.5 hover:bg-terminal-hover/40 transition border-l-2"
-                    style={{ borderLeftColor: stripe }}
-                  >
-                    <div className="flex items-center justify-between gap-2 text-[10px] text-terminal-muted mb-1">
-                      <span className="font-mono">
-                        {timeStr} · {item.source}
-                      </span>
-                      <span
-                        className={`px-1.5 py-0.5 rounded font-mono ${
-                          item.impact_level >= 4
-                            ? "bg-amber-500/20 text-amber-300"
-                            : "bg-slate-800 text-slate-400"
-                        }`}
-                      >
-                        Lv.{item.impact_level}
-                      </span>
-                    </div>
-                    <h3 className="text-xs font-medium text-slate-100 leading-snug">
-                      {item.title}
-                    </h3>
-                    <div className="flex flex-wrap items-center gap-1 mt-1.5">
-                      {item.related_sectors.slice(0, 3).map((sec) => (
-                        <span
-                          key={sec}
-                          className="px-1.5 py-0.5 rounded bg-terminal-bg border border-terminal-border text-[10px] text-slate-400"
-                        >
-                          {sec}
-                        </span>
-                      ))}
-                      {item.related_stocks.slice(0, 3).map((st) => (
-                        <button
-                          key={st.symbol}
-                          type="button"
-                          onClick={() => onSelectSymbol(st.symbol)}
-                          className="px-1.5 py-0.5 rounded bg-sky-500/10 hover:bg-sky-500/20 border border-sky-500/30 text-[10px] text-sky-300 font-mono"
-                        >
-                          {st.name}
-                        </button>
-                      ))}
-                    </div>
-                  </article>
-                );
-              })
+            {leftFeedTab === "news" && (
+              <div className="flex items-center gap-1.5 text-[11px]">
+                <select
+                  aria-label="快讯影响等级过滤"
+                  value={newsMinImpact}
+                  onChange={(e) => onNewsFilterChange(Number(e.target.value), newsWatchlistOnly)}
+                  className="bg-terminal-bg border border-terminal-border rounded px-1.5 py-0.5 text-[10px] text-slate-200"
+                >
+                  <option value={1}>全部</option>
+                  <option value={3}>≥3级</option>
+                  <option value={4}>≥4级</option>
+                </select>
+                <label className="inline-flex items-center gap-1 text-slate-300 cursor-pointer text-[10px]">
+                  <input
+                    type="checkbox"
+                    checked={newsWatchlistOnly}
+                    onChange={(e) => onNewsFilterChange(newsMinImpact, e.target.checked)}
+                  />
+                  <span>自选</span>
+                </label>
+              </div>
             )}
           </div>
+
+          {leftFeedTab === "radar" ? (
+            <ShortTermRadarPanel
+              events={shortTermEvents}
+              sentinel={sentinelConfig}
+              scanning={scanningShortTerm}
+              colorScheme={colorScheme}
+              onScanNow={onScanShortTerm}
+              onToggleSentinel={onToggleSentinel}
+              onOpenSentinelSettings={onOpenSentinelSettings}
+              onSelectSymbol={onSelectSymbol}
+            />
+          ) : (
+            <div className="max-h-[450px] overflow-y-auto divide-y divide-[#18212d]">
+              {news.length === 0 ? (
+                <div className="p-4 text-center text-xs text-terminal-muted">暂无符合筛选条件的快讯</div>
+              ) : (
+                news.map((item) => {
+                  const stripe =
+                    item.sentiment === "positive"
+                      ? palette.upHex
+                      : item.sentiment === "negative"
+                      ? palette.downHex
+                      : "#475569";
+                  const timeStr = item.published_at ? item.published_at.slice(11, 16) : "";
+                  return (
+                    <article
+                      key={item.id}
+                      className="p-2.5 hover:bg-terminal-hover/40 transition border-l-2"
+                      style={{ borderLeftColor: stripe }}
+                    >
+                      <div className="flex items-center justify-between gap-2 text-[10px] text-terminal-muted mb-1">
+                        <span className="font-mono">
+                          {timeStr} · {item.source}
+                        </span>
+                        <span
+                          className={`px-1.5 py-0.5 rounded font-mono ${
+                            item.impact_level >= 4
+                              ? "bg-amber-500/20 text-amber-300"
+                              : "bg-slate-800 text-slate-400"
+                          }`}
+                        >
+                          Lv.{item.impact_level}
+                        </span>
+                      </div>
+                      <h3 className="text-xs font-medium text-slate-100 leading-snug">
+                        {item.title}
+                      </h3>
+                      <div className="flex flex-wrap items-center gap-1 mt-1.5">
+                        {item.related_sectors.slice(0, 3).map((sec) => (
+                          <span
+                            key={sec}
+                            className="px-1.5 py-0.5 rounded bg-terminal-bg border border-terminal-border text-[10px] text-slate-400"
+                          >
+                            {sec}
+                          </span>
+                        ))}
+                        {item.related_stocks.slice(0, 3).map((st) => (
+                          <button
+                            key={st.symbol}
+                            type="button"
+                            onClick={() => onSelectSymbol(st.symbol)}
+                            className="px-1.5 py-0.5 rounded bg-sky-500/10 hover:bg-sky-500/20 border border-sky-500/30 text-[10px] text-sky-300 font-mono"
+                          >
+                            {st.name}
+                          </button>
+                        ))}
+                      </div>
+                    </article>
+                  );
+                })
+              )}
+            </div>
+          )}
         </section>
       </div>
 
@@ -405,6 +473,8 @@ export function MainWorkbench({
           data={klineData}
           minuteData={minuteData}
           orderBook={orderBook}
+          boardMetrics={boardMetrics}
+          liveSignals={liveSignals}
           loading={klineLoading}
           minuteLoading={minuteLoading}
           period={klinePeriod}

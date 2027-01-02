@@ -8,6 +8,7 @@ from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.middleware.gzip import GZipMiddleware
 
 from app.auth import AccessGateMiddleware, verify_ws_request
 from app.collectors.stock_directory import ensure_stock_directory_seeded
@@ -58,11 +59,12 @@ def create_app() -> FastAPI:
     settings = get_settings()
     app = FastAPI(
         title="DINGPAN A股实时分析与策略复盘平台",
-        version="0.5.0",
-        description="A股实时快讯、情绪周期、集合竞价监控、多策略LLM研判与胜率归因平台",
+        version="0.6.0",
+        description="A股实时快讯、情绪周期、集合竞价监控、短线异动精灵、多策略LLM研判与胜率归因平台",
         lifespan=lifespan,
     )
 
+    app.add_middleware(GZipMiddleware, minimum_size=1000)
     app.add_middleware(
         CORSMiddleware,
         allow_origins=settings.cors_origin_list,

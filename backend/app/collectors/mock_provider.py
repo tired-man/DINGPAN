@@ -607,6 +607,8 @@ class MockMarketAdapter(MarketDataAdapter):
             "vol_ratio": round(r.uniform(0.6, 2.8), 2),
             "outer_vol": outer_vol,
             "inner_vol": inner_vol,
+            "float_mv": round(r.uniform(85.0, 2800.0), 2),
+            "total_mv": round(r.uniform(110.0, 3500.0), 2),
             "bids": bids,
             "asks": asks,
             "bid1": bids[0]["price"],

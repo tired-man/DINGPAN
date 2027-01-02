@@ -76,17 +76,26 @@ def trigger_cron_job(
         res = backfill_forward_returns(db)
         detail = res if isinstance(res, dict) else {"result": str(res)}
     elif job_name == "continuous_news_sentiment":
+        from app.engines.short_term_engine import scan_watchlist_short_term_anomalies
+
         news = collect_and_persist_news(db, limit=30, force_live=True, broadcast=True)
         sent = collect_and_persist_sentiment(db, force_live=True, broadcast=True)
+        st_res = scan_watchlist_short_term_anomalies(db, broadcast=True)
         alerts = evaluate_active_alerts(db, broadcast=True)
         detail = {
             "news_count": len(news),
             "sentiment_score": sent.get("sentiment_score"),
-            "alerts_triggered": len(alerts),
+            "alerts_triggered": len(alerts) + st_res["triggered_count"],
         }
     elif job_name == "evaluate_alerts":
+        from app.engines.short_term_engine import scan_watchlist_short_term_anomalies
+
+        st_res = scan_watchlist_short_term_anomalies(db, broadcast=True)
         alerts = evaluate_active_alerts(db, broadcast=True)
-        detail = {"alerts_triggered": len(alerts)}
+        detail = {
+            "alerts_triggered": len(alerts) + st_res["triggered_count"],
+            "short_term_triggered": st_res["triggered_count"],
+        }
 
     return {
         "ok": True,
